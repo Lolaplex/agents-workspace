@@ -27,7 +27,10 @@
   - `browser`: `<ws>/browser`
   - `claude`: `~/.claude` (home dir, not inside `<ws>`)
 - **File domains**: `config` -> `<ws>/config.json`, `members` ->
-  `<ws>/members.json`, `sync_config` -> `<ws>/sync_config.json`,
+  `<ws>/members.json` (member rows may carry active/revoked
+  `known_as` provider bindings; `subject`, `username`,
+  `display_name`, and `server_nick` are distinct claims), `sync_config` ->
+  `<ws>/sync_config.json`,
   `mcp` -> `<ws>/mcp.json`, `calendar` -> `<ws>/calendar.json`,
   `workspace` -> `<ws>/workspace.json`, `store` -> `<ws>/store.db`
   (path contract only — raw `.db` files never sync), `secrets` ->

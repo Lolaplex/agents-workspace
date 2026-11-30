@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -20,7 +22,18 @@ __all__ = [
     "add_member",
     "remove_member",
     "migrate_members",
+    "validate_known_as_binding",
+    "did_web_known_as_envelope",
+    "find_member_by_known_as",
+    "upsert_known_as",
+    "revoke_known_as",
+    "can_approve",
+    "can_manage_room",
 ]
+
+_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_TEXT_CLAIM_KEYS = ("username", "display_name", "server_nick")
+_ADMIN_ROLES = frozenset({"owner", "admin"})
 
 
 def _member_id(raw: str) -> str:
@@ -28,6 +41,103 @@ def _member_id(raw: str) -> str:
         return _valid_id(raw)
     except ValueError:
         raise ValueError(f"invalid member id: {raw!r}") from None
+
+
+def _clean_claim_text(raw: Any, key: str) -> str:
+    text = str(raw or "").strip()
+    if any(ch in text for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"known_as {key} must be one line")
+    return text[:160]
+
+
+def _clean_subject(raw: Any) -> str:
+    subject = str(raw or "").strip()
+    if not subject:
+        raise ValueError("known_as subject is required")
+    if any(ch.isspace() for ch in subject) or "\x00" in subject:
+        raise ValueError("known_as subject must not contain whitespace")
+    return subject[:160]
+
+
+def validate_known_as_binding(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate one provider binding without conflating identity claim fields.
+
+    ``subject`` is the stable provider-local id. ``username`` is the mutable
+    platform handle, ``display_name`` the human presentation claim, and
+    ``server_nick`` a guild/chat-scoped presentation claim. They are separate
+    fields by design; none of the mutable names is identity evidence.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("known_as binding must be an object")
+    provider = str(raw.get("provider") or "").strip().lower()
+    if not _PROVIDER_RE.fullmatch(provider):
+        raise ValueError(f"invalid known_as provider: {raw.get('provider')!r}")
+    out: dict[str, Any] = {
+        "provider": provider,
+        "subject": _clean_subject(raw.get("subject")),
+    }
+    for key in _TEXT_CLAIM_KEYS:
+        value = _clean_claim_text(raw.get(key), key)
+        if value:
+            out[key] = value
+    proof = str(raw.get("proof") or "").strip()
+    if proof:
+        out["proof"] = proof[:80]
+    for key in ("valid_from", "revoked_at"):
+        value = str(raw.get(key) or "").strip()
+        if value:
+            if any(ch in value for ch in ("\r", "\n", "\x00")):
+                raise ValueError(f"known_as {key} must be one line")
+            out[key] = value[:80]
+    return out
+
+
+def _check_known_as(rows: Any) -> list[dict[str, Any]]:
+    if rows in (None, ""):
+        return []
+    if not isinstance(rows, list):
+        raise ValueError("known_as must be a list")
+    return [validate_known_as_binding(row) for row in rows]
+
+
+def did_web_known_as_envelope(
+    subject: str,
+    known_as: Iterable[dict[str, Any]],
+    *,
+    issuer: str = "",
+    envelope_id: str = "",
+) -> dict[str, Any]:
+    """Return the portable one-identity/many-provider-bindings claim envelope.
+
+    This is intentionally a signed-claim envelope shape, not a public DID
+    document. Rich workspace-scoped bindings must not be published into the
+    minimal ``did:web`` document itself; the DID document may reference this
+    envelope or a hash of it when the operator chooses to publish it.
+    """
+    did = str(subject or "").strip()
+    if not did.startswith("did:web:"):
+        raise ValueError("did_web_known_as_envelope subject must be a did:web DID")
+    out = {
+        "type": "KnownAsEnvelope",
+        "version": 1,
+        "subject": did,
+        "issuer": str(issuer or "").strip() or did,
+        "known_as": _check_known_as(list(known_as)),
+    }
+    ident = str(envelope_id or "").strip()
+    if ident:
+        out["id"] = ident
+    return out
+
+
+def can_approve(role: str) -> bool:
+    """Strict default: only workspace owners/admins decide mutating approvals."""
+    return str(role or "").strip().lower() in _ADMIN_ROLES
+
+
+def can_manage_room(role: str) -> bool:
+    """Strict default: room settings are owner/admin actions, not member actions."""
+    return str(role or "").strip().lower() in _ADMIN_ROLES
 
 
 def _check(row: dict[str, Any]) -> dict[str, Any]:
@@ -39,6 +149,9 @@ def _check(row: dict[str, Any]) -> dict[str, Any]:
     did = str(row.get("did") or "").strip()
     if did:
         out["did"] = did
+    known_as = _check_known_as(row.get("known_as"))
+    if known_as:
+        out["known_as"] = known_as
     return out
 
 
@@ -67,11 +180,36 @@ def read_members(ws: Workspace) -> list[dict[str, Any]]:
     return [m for m in rows if isinstance(m, dict) and m.get("id")]
 
 
+def _active_binding_key(binding: dict[str, Any]) -> tuple[str, str]:
+    return (
+        str(binding.get("provider") or "").strip().lower(),
+        str(binding.get("subject") or "").strip(),
+    )
+
+
+def _check_unique_active_bindings(rows: list[dict[str, Any]]) -> None:
+    seen: dict[tuple[str, str], str] = {}
+    for member in rows:
+        uid = str(member.get("id") or "")
+        for binding in member.get("known_as") or []:
+            if not isinstance(binding, dict) or not _binding_active(binding):
+                continue
+            key = _active_binding_key(binding)
+            other = seen.get(key)
+            if other is not None:
+                raise ValueError(
+                    "active known_as binding "
+                    f"{key[0]}:{key[1]} is claimed by both {other} and {uid}"
+                )
+            seen[key] = uid
+
+
 def write_members(
     ws: Workspace, members: Iterable[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Validate and atomically replace the registry. Returns stored rows."""
     rows = [_check(m) for m in members]
+    _check_unique_active_bindings(rows)
     _write(ws.members, rows)
     return rows
 
@@ -84,14 +222,144 @@ def member_role(ws: Workspace, user_id: str) -> str:
     return ""
 
 
+def _binding_active(binding: dict[str, Any]) -> bool:
+    return not str(binding.get("revoked_at") or "").strip()
+
+
+def find_member_by_known_as(
+    ws: Workspace, provider: str, subject: str | int
+) -> dict[str, Any] | None:
+    """Find a member through an active ``known_as(provider, subject)`` binding.
+
+    The returned copy carries ``matched_known_as`` for display/attribution;
+    that key is caller-local and is never persisted in ``members.json``.
+    """
+    wanted_provider = str(provider or "").strip().lower()
+    wanted_subject = str(subject or "").strip()
+    if not wanted_provider or not wanted_subject:
+        return None
+    matches: list[dict[str, Any]] = []
+    for member in read_members(ws):
+        rows = member.get("known_as")
+        if not isinstance(rows, list):
+            continue
+        for raw in rows:
+            if not isinstance(raw, dict):
+                continue
+            if (
+                str(raw.get("provider") or "").strip().lower() == wanted_provider
+                and str(raw.get("subject") or "").strip() == wanted_subject
+                and _binding_active(raw)
+            ):
+                out = dict(member)
+                out["matched_known_as"] = dict(raw)
+                matches.append(out)
+                break
+    # Ambiguous identity is not a weak match: fail closed and force the
+    # operator to revoke/correct one binding explicitly.
+    return matches[0] if len(matches) == 1 else None
+
+
+def upsert_known_as(
+    ws: Workspace, user_id: str, binding: dict[str, Any]
+) -> dict[str, Any]:
+    """Attach or replace one provider binding on an existing member."""
+    uid = _member_id(user_id)
+    checked = validate_known_as_binding(binding)
+    rows = read_members(ws)
+    for idx, member in enumerate(rows):
+        if str(member.get("id") or "") != uid:
+            continue
+        current = [
+            validate_known_as_binding(raw)
+            for raw in member.get("known_as") or []
+            if isinstance(raw, dict)
+        ]
+        replaced = False
+        for pos, old in enumerate(current):
+            if (
+                old.get("provider") == checked["provider"]
+                and old.get("subject") == checked["subject"]
+            ):
+                current[pos] = checked
+                replaced = True
+                break
+        if not replaced:
+            current.append(checked)
+        updated = dict(member)
+        updated["known_as"] = current
+        rows[idx] = updated
+        write_members(ws, rows)
+        out = dict(updated)
+        out["matched_known_as"] = dict(checked)
+        return out
+    raise KeyError(f"unknown workspace member: {uid}")
+
+
+def revoke_known_as(
+    ws: Workspace,
+    user_id: str,
+    provider: str,
+    subject: str | int,
+    *,
+    revoked_at: str = "",
+) -> bool:
+    """Revoke one binding by recording a revocation timestamp, never rewriting it away."""
+    uid = _member_id(user_id)
+    wanted_provider = str(provider or "").strip().lower()
+    wanted_subject = str(subject or "").strip()
+    rows = read_members(ws)
+    changed = False
+    stamp = str(revoked_at or "").strip() or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    for idx, member in enumerate(rows):
+        if str(member.get("id") or "") != uid:
+            continue
+        current = [
+            validate_known_as_binding(raw)
+            for raw in member.get("known_as") or []
+            if isinstance(raw, dict)
+        ]
+        for pos, binding in enumerate(current):
+            if (
+                binding.get("provider") == wanted_provider
+                and binding.get("subject") == wanted_subject
+                and _binding_active(binding)
+            ):
+                binding = dict(binding)
+                binding["revoked_at"] = stamp
+                current[pos] = validate_known_as_binding(binding)
+                changed = True
+                break
+        if changed:
+            updated = dict(member)
+            updated["known_as"] = current
+            rows[idx] = updated
+            write_members(ws, rows)
+            return True
+    return False
+
+
 def add_member(
     ws: Workspace, user_id: str, *, role: str = "member", did: str = ""
 ) -> dict[str, Any]:
-    """Upsert one member (re-adding replaces the row)."""
-    rows = [m for m in read_members(ws) if m.get("id") != user_id]
-    row = _check({"id": user_id, "role": role, "did": did})
+    """Upsert one member; role/did changes preserve existing provider bindings."""
+    existing: dict[str, Any] = {}
+    rows = []
+    for row in read_members(ws):
+        if row.get("id") == user_id:
+            existing = dict(row)
+            continue
+        rows.append(row)
+    row = _check(
+        {
+            "id": user_id,
+            "role": role,
+            "did": did or str(existing.get("did") or ""),
+            "known_as": existing.get("known_as") or [],
+        }
+    )
     rows.append(row)
-    _write(ws.members, rows)
+    write_members(ws, rows)
     return row
 
 
@@ -146,5 +414,5 @@ def migrate_members(
             )
         )
         have.add(uid)
-    _write(ws.members, rows)
-    return rows
+    write_members(ws, rows)
+    return read_members(ws)
