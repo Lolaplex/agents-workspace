@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Secret boundary**: `resolve_secret(..., scope="workspace")` searches ONLY `<ws>/secrets.json` — never the host vault, OS keyring, `legacy <host>/secrets.json`, or env — and never resolves `INFRA_SECRET_KEYS`. `expand_secrets(..., scope=...)` forwards the scope and blocks infra keys for workspace manifests. `doctor()` now flags malformed `sync_policy`/`sync_hosts` and secret-like keys in `<ws>/workspace.json`/`<ws>/config.json`. `AGENTS_WORKDIR_LOCK`/`AGENTS_WORKDIR_ALLOW`/`AGENTS_WORKSPACE_ALLOW` are resolver-owned (`_ENV_KEYS`, no cross-workspace leaks); `AGENTS_STORE_DB` is allowlisted into container envs (`_SAFE_AGENTS_ENV`).
 
 ### Added
+- Immutable workspace `origin_host_id` stamped at creation, preserved across adoption, exported in `Workspace.to_dict()`, and protected by `Host.update_workspace()` with backfill-only semantics for legacy workspaces.
+- `new_workspace_id()` plus blank-id `Host.create()` minting collision-safe `ws_<12hex>` ids while explicit ids stay backwards-compatible.
+- Archive lifecycle APIs `Host.list_archived_workspaces()`, `Host.restore_workspace()`, and `Host.purge_archived_workspace()` over `workspaces/.trash`, including strict traversal/symlink validation, metadata fallback, newest-first listing, restore collision refusal, and same-second archive collision handling.
+
 - `Host.host_id()` (persisted `<host>/host.json`), `run/serve.json` contract (`read_serve_state`/`write_serve_state` with `host_id`), `resolve_entry_workspace()` deterministic workspace pick, `resolve_relay_token()` vault-aware token resolution (#37).
 - Per-workspace `workdir`/`workdir_lock`/`browser_profile` on `update_workspace()` plus `<ws>/config.json` `approval.mode` (off|ask|strict); `AGENTS_WORKDIR`/`AGENTS_WORKDIR_LOCK` env contract (#38).
 - `ws.store_db`/`ws.store_exports` + `AGENTS_STORE_DB` env ownership for workspace-scoped storage (#39).
