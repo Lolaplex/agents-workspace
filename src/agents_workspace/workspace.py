@@ -196,6 +196,11 @@ _ENV_KEYS = frozenset(
 )
 
 _ID_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_ORIGIN_HOST_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
+_ARCHIVE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,160}$")
+_ARCHIVE_STAMP_RE = re.compile(
+    r"^(?P<ws_id>.+)-(?P<stamp>\d{8}T\d{6})(?:-.*)?$"
+)
 # HLC-safe sync node id (agents-store _NODE_RE forbids ":" in node ids).
 _NODE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
@@ -247,6 +252,56 @@ def _valid_id(ws_id: str) -> str:
     if not ws_id or not _ID_OK.match(ws_id) or ".." in ws_id:
         raise ValueError(f"invalid workspace id: {ws_id!r}")
     return ws_id
+
+
+def new_workspace_id() -> str:
+    """Mint a globally unique workspace id (``ws_`` + 12 hex chars)."""
+    return f"ws_{secrets.token_hex(6)}"
+
+
+def _validate_origin_host_id(value) -> str:
+    """Strict write-side origin host id, or ``""`` when unset."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"origin_host_id must be a string, got {type(value).__name__}"
+        )
+    clean = value.strip()
+    if not clean:
+        return ""
+    if not _ORIGIN_HOST_ID_RE.fullmatch(clean):
+        raise ValueError(f"invalid origin_host_id: {value!r}")
+    return clean
+
+
+def _valid_archive_id(archive_id: str) -> str:
+    """Validate a trash entry as one safe path segment."""
+    if not isinstance(archive_id, str) or not archive_id:
+        raise ValueError(f"invalid archive id: {archive_id!r}")
+    if (
+        "/" in archive_id
+        or "\\" in archive_id
+        or ".." in archive_id
+        or "\x00" in archive_id
+        or not _ARCHIVE_ID_RE.fullmatch(archive_id)
+    ):
+        raise ValueError(f"invalid archive id: {archive_id!r}")
+    return archive_id
+
+
+def _archive_name_parts(name: str) -> tuple[str, datetime | None]:
+    """Fallback workspace id and UTC archive timestamp encoded in a name."""
+    match = _ARCHIVE_STAMP_RE.match(name)
+    if not match:
+        return name, None
+    try:
+        stamp = datetime.strptime(
+            match.group("stamp"), "%Y%m%dT%H%M%S"
+        ).replace(tzinfo=timezone.utc)
+    except ValueError:
+        stamp = None
+    return match.group("ws_id"), stamp
 
 
 def default_host_dir() -> Path:
@@ -837,6 +892,7 @@ class Host:
             parent_workspace=str(meta.get("parent_workspace") or ""),
             isolation=str(meta.get("isolation") or ""),
             image=str(meta.get("image") or ""),
+            origin_host_id=str(meta.get("origin_host_id") or ""),
             **_ownership_from_meta(meta),
             source_env=dict(env or {}),
             apply_overrides=False,
@@ -873,7 +929,7 @@ class Host:
 
     def create(
         self,
-        ws_id: str,
+        ws_id: str = "",
         label: str = "",
         persona: str = "default",
         *,
@@ -884,6 +940,7 @@ class Host:
         default_host: str | None = None,
         repos: list | tuple | None = None,
         execution: Mapping | None = None,
+        origin_host_id: str = "",
         env: Mapping[str, str] | None = None,
     ) -> "Workspace":
         """Create ``<host>/workspaces/<id>`` plus its first persona.
@@ -893,6 +950,15 @@ class Host:
         workspace already exists. ``local`` + non-empty ``sync_hosts``
         raises ``ValueError``.
         """
+        ws_id = (ws_id or "").strip()
+        if not ws_id:
+            pool = self._workspaces_dir(env)
+            while True:
+                candidate = new_workspace_id()
+                if not (pool / candidate).exists():
+                    ws_id = candidate
+                    break
+        clean_origin = _validate_origin_host_id(origin_host_id)
         base = self.workspace(ws_id, env=env)
         policy = (
             base.sync_policy
@@ -927,6 +993,7 @@ class Host:
             default_host=dhost,
             repos=repos_t,
             execution=exec_d,
+            origin_host_id=clean_origin,
         )
         if isolation or image:
             base = replace(base, isolation=isolation, image=image)
@@ -1029,6 +1096,7 @@ class Host:
         default_host: str | None = _UNSET,
         repos: list | tuple | None = _UNSET,
         execution: Mapping | None = _UNSET,
+        origin_host_id: str | None = _UNSET,
         env: Mapping[str, str] | None = None,
     ) -> "Workspace":
         """Atomically patch ``<ws>/workspace.json`` and return the workspace.
@@ -1110,6 +1178,14 @@ class Host:
                     meta["execution"] = merged
                 else:
                     meta.pop("execution", None)
+        if origin_host_id is not _UNSET:
+            clean_origin = _validate_origin_host_id(origin_host_id)
+            existing_origin = str(meta.get("origin_host_id") or "")
+            if existing_origin:
+                if clean_origin != existing_origin:
+                    raise ValueError("origin_host_id is immutable")
+            elif clean_origin:
+                meta["origin_host_id"] = clean_origin
         # Invariant (fail-closed): policy "local" (the default when the
         # field is absent) can never coexist with a sync_hosts allowlist.
         eff_policy = str(meta.get("sync_policy") or "local").strip().lower()
@@ -1160,8 +1236,87 @@ class Host:
         trash.mkdir(exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
         dst = trash / f"{ws_id}-{stamp}"
+        while dst.exists():
+            dst = trash / f"{ws_id}-{stamp}-{secrets.token_hex(2)}"
         shutil.move(str(root), str(dst))
         return dst
+
+    def _archive_target(
+        self, archive_id: str, *, env: Mapping[str, str] | None = None
+    ) -> Path:
+        archive_id = _valid_archive_id(archive_id)
+        trash = self._workspaces_dir(env) / ".trash"
+        target = trash / archive_id
+        if (
+            target.parent != trash
+            or target.is_symlink()
+            or not target.is_dir()
+            or not (target / "workspace.json").is_file()
+        ):
+            raise ValueError(f"unknown archived workspace: {archive_id!r}")
+        return target
+
+    def list_archived_workspaces(
+        self, *, env: Mapping[str, str] | None = None
+    ) -> list[dict]:
+        """List archived workspaces under ``workspaces/.trash`` newest first."""
+        trash = self._workspaces_dir(env) / ".trash"
+        if not trash.is_dir():
+            return []
+        rows: list[tuple[datetime, str, dict]] = []
+        for entry in trash.iterdir():
+            try:
+                _valid_archive_id(entry.name)
+            except ValueError:
+                continue
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if not (entry / "workspace.json").is_file():
+                continue
+            meta = _read_meta(entry)
+            fallback_id, stamp = _archive_name_parts(entry.name)
+            ws_id = str(meta.get("id") or fallback_id)
+            if stamp is None:
+                try:
+                    stamp = datetime.fromtimestamp(
+                        entry.stat().st_mtime, timezone.utc
+                    )
+                except OSError:
+                    stamp = datetime.fromtimestamp(0, timezone.utc)
+            row = {
+                "archive_id": entry.name,
+                "id": ws_id,
+                "label": str(meta.get("label") or ws_id),
+                "origin_host_id": str(meta.get("origin_host_id") or ""),
+                "archived_at": stamp.isoformat(),
+                "dir": str(entry),
+            }
+            rows.append((stamp, entry.name, row))
+        rows.sort(key=lambda item: item[1])
+        rows.sort(key=lambda item: item[0], reverse=True)
+        return [row for _, _, row in rows]
+
+    def restore_workspace(
+        self, archive_id: str, *, env: Mapping[str, str] | None = None
+    ) -> "Workspace":
+        """Move an archived workspace back into the live workspace pool."""
+        target = self._archive_target(archive_id, env=env)
+        meta = _read_meta(target)
+        fallback_id, _ = _archive_name_parts(target.name)
+        ws_id = _valid_id(str(meta.get("id") or fallback_id))
+        dst = self._workspaces_dir(env) / ws_id
+        if dst.exists():
+            raise ValueError(f"workspace id already exists: {ws_id!r}")
+        shutil.move(str(target), str(dst))
+        return self.workspace(ws_id, env=env)
+
+    def purge_archived_workspace(
+        self, archive_id: str, *, env: Mapping[str, str] | None = None
+    ) -> Path:
+        """Permanently remove one validated archived workspace directory."""
+        target = self._archive_target(archive_id, env=env)
+        shutil.rmtree(target)
+        return target
 
 
 @dataclass(frozen=True)
@@ -1177,6 +1332,7 @@ class Workspace:
     parent_workspace: str = ""  # reserved for Track E job workspaces
     isolation: str = ""  # manifest: local | container (runtime.py resolves)
     image: str = ""  # optional container image override
+    origin_host_id: str = ""
     # ownership / distribution contract (agents-workspace#43, #44):
     # local = never emits ops (fail-closed default); synced = op-log sync
     # to sync_hosts, the hub channel device ids (empty = CLOSED, zero
@@ -1281,6 +1437,7 @@ class Workspace:
             parent_workspace=str(meta.get("parent_workspace") or ""),
             isolation=str(meta.get("isolation") or ""),
             image=str(meta.get("image") or ""),
+            origin_host_id=str(meta.get("origin_host_id") or ""),
             **_ownership_from_meta(meta),
             source_env=dict(env),
             apply_overrides=True,
@@ -1318,6 +1475,7 @@ class Workspace:
             parent_workspace=str(meta.get("parent_workspace") or ""),
             isolation=str(meta.get("isolation") or ""),
             image=str(meta.get("image") or ""),
+            origin_host_id=str(meta.get("origin_host_id") or ""),
             **_ownership_from_meta(meta),
             source_env=env,
             apply_overrides=False,
@@ -1611,6 +1769,13 @@ class Workspace:
             meta["isolation"] = self.isolation
         if self.image:
             meta["image"] = self.image
+        existing_origin = str(meta.get("origin_host_id") or "")
+        if existing_origin:
+            meta["origin_host_id"] = existing_origin
+        else:
+            meta["origin_host_id"] = (
+                self.origin_host_id.strip() or self.host.host_id()
+            )
         # Ownership contract: policy is always written (fail-closed
         # "local" default); local + allowlist can never be persisted.
         meta["sync_policy"] = (
@@ -1642,6 +1807,7 @@ class Workspace:
             label=meta["label"],
             default_persona=meta["default_persona"],
             parent_workspace=str(meta.get("parent_workspace") or ""),
+            origin_host_id=meta["origin_host_id"],
             sync_policy=meta["sync_policy"],
         )
 
@@ -1816,6 +1982,7 @@ class Workspace:
             "label": self.label,
             "default_persona": self.default_persona,
             "parent_workspace": self.parent_workspace,
+            "origin_host_id": self.origin_host_id,
             "sync_policy": self.sync_policy,
             "sync_hosts": list(self.sync_hosts),
             "default_host": self.default_host,
