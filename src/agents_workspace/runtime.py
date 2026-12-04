@@ -17,7 +17,7 @@ import subprocess
 import time
 from typing import Mapping
 
-from .workspace import INFRA_SECRET_KEYS, Workspace
+from .workspace import INFRA_SECRET_KEYS, Workspace, read_workspace_config
 
 LABEL = "klanker-ws"
 ENV_ISOLATION = "AGENTS_WS_ISOLATION"
@@ -107,7 +107,9 @@ ENV_PASSTHROUGH_PREFIXES = (
 )
 
 
-def _passthrough_keys(host_env: Mapping[str, str]) -> list[str]:
+def _passthrough_keys(
+    host_env: Mapping[str, str], *, allow_host_git: bool = True
+) -> list[str]:
     blocked = INFRA_SECRET_KEYS | {
         "AGENTS_SYNC_TOKEN",
         "AGENTS_ACP_API_KEY",
@@ -117,6 +119,10 @@ def _passthrough_keys(host_env: Mapping[str, str]) -> list[str]:
     out: list[str] = []
     for k in host_env:
         if k in blocked or k.startswith("RELAY_"):
+            continue
+        if not allow_host_git and (
+            k in ("GH_TOKEN", "GITHUB_TOKEN") or k.startswith("GIT_")
+        ):
             continue
         if k in _SAFE_AGENTS_ENV or any(k.startswith(p) for p in ENV_PASSTHROUGH_PREFIXES):
             out.append(k)
@@ -128,9 +134,51 @@ def _env(env: Mapping[str, str] | None) -> Mapping[str, str]:
 
 
 def isolation_of(ws: Workspace, env: Mapping[str, str] | None = None) -> str:
-    """Effective isolation: manifest > AGENTS_WS_ISOLATION > local."""
+    """Effective isolation: manifest > AGENTS_WS_ISOLATION > local.
+
+    Shared workspaces without an explicit isolation may be defaulted to
+    ``container`` via ``AGENTS_WS_DEFAULT_SHARED_ISOLATION=container``."""
     mode = (ws.isolation or _env(env).get(ENV_ISOLATION, "")).strip().lower()
-    return "container" if mode == "container" else "local"
+    if mode == "container":
+        return "container"
+    if (
+        not mode
+        and ws.sync_policy == "shared"
+        and _env(env).get("AGENTS_WS_DEFAULT_SHARED_ISOLATION", "").strip().lower()
+        == "container"
+    ):
+        return "container"
+    return "local"
+
+
+def is_sandboxed(ws: Workspace, env: Mapping[str, str] | None = None) -> bool:
+    """True when the workspace executes inside a container boundary."""
+    return isolation_of(ws, env) == "container"
+
+
+def guest_execution_allowed(
+    ws: Workspace, env: Mapping[str, str] | None = None
+) -> tuple[bool, str]:
+    """Whether a guest/member turn may execute in this workspace.
+
+    Allowed inside a container sandbox, or when the owner explicitly
+    opted in via ``execution.allow_guest_local`` together with
+    ``approval.mode=strict`` in the workspace config."""
+    if is_sandboxed(ws, env):
+        return True, ""
+    if ws.execution.get("allow_guest_local") is True:
+        try:
+            cfg = read_workspace_config(ws)
+        except Exception:
+            cfg = {}
+        approval = cfg.get("approval")
+        if isinstance(approval, Mapping) and approval.get("mode") == "strict":
+            return True, ""
+    return (
+        False,
+        "guest execution requires isolation=container (or explicit "
+        "execution.allow_guest_local with approval.mode=strict)",
+    )
 
 
 def docker_bin() -> str | None:
@@ -167,11 +215,12 @@ def _container_name(ws: Workspace) -> str:
     return f"{LABEL}-{ws.id}"
 
 
-def _docker(*args: str) -> subprocess.CompletedProcess:
+def _docker(*args: str, timeout: float = 15.0) -> subprocess.CompletedProcess:
     return subprocess.run(
         [docker_bin() or "docker", *args],
         capture_output=True,
         encoding="utf-8", errors="replace",
+        timeout=timeout,
     )
 
 
@@ -200,17 +249,36 @@ def ensure_container(
             return name
         _docker("rm", "-f", name)
     workdir = ws.workdir if ws.workdir.is_dir() else ws.dir
-    run = _docker(
+    execution = ws.execution or {}
+    pids = execution.get("container_pids_limit") or "256"
+    memory = execution.get("container_memory") or "512m"
+    cpus = execution.get("container_cpus") or "1"
+    net = str(
+        execution.get("container_net")
+        or _env(env).get("AGENTS_WS_CONTAINER_NET", "")
+    ).strip().lower()
+    net_none = net == "none" or (
+        ws.sync_policy == "shared" and net != "bridge"
+    )
+    argv = [
         "run", "-d",
         "--name", name,
         "--label", f"{LABEL}={ws.id}",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
+        f"--pids-limit={pids}",
+        f"--memory={memory}",
+        f"--cpus={cpus}",
+    ]
+    if net_none:
+        argv.append("--network=none")
+    argv += [
         "-v", f"{_host_mount(ws, env)}:{CONTAINER_WS}",
         "-w", _to_container_path(ws, _posix(workdir)),
         image_for(ws, env),
         "sleep", "infinity",
-    )
+    ]
+    run = _docker(*argv)
     if run.returncode != 0:
         raise RuntimeError(
             f"container spawn failed for workspace {ws.id!r}: "
@@ -277,6 +345,10 @@ def _merge_spawn_env(
     return merged
 
 
+def _allow_host_git(ws: Workspace) -> bool:
+    return ws.sync_policy != "shared" or bool(ws.execution.get("allow_host_git"))
+
+
 def spawn(
     ws: Workspace,
     argv: list[str],
@@ -303,7 +375,7 @@ def spawn(
     if isolation_of(ws, env) != "container":
         return subprocess.Popen(argv, env=child_env, **kw)
     name = ensure_container(ws, env=env)
-    keys = _passthrough_keys(child_env)
+    keys = _passthrough_keys(child_env, allow_host_git=_allow_host_git(ws))
     cmd = [docker_bin() or "docker", "exec", "-i"]
     cmd += _docker_env_flags({k: "" for k in keys})
     cmd += [name, *argv]
@@ -355,7 +427,7 @@ def run(
             env=child_env, timeout=timeout or None,
         )
     name = ensure_container(ws, env=env)
-    keys = _passthrough_keys(child_env)
+    keys = _passthrough_keys(child_env, allow_host_git=_allow_host_git(ws))
     cmd = [docker_bin() or "docker", "exec", "-i"]
     cmd += _docker_env_flags({k: "" for k in keys})
     cmd += [name, *argv]

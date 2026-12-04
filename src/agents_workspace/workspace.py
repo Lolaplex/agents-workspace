@@ -62,6 +62,7 @@ INFRA_SECRET_KEYS = frozenset({
     "DOCKER_HOST",
     "AGENTS_SYNC_SERVER_SECRET",
     "AGENTS_TERMINAL_NOTIFY_SECRET",
+    "DISCORD_BOT_TOKEN",
 })
 
 LLM_SECRET_KEYS = frozenset({
@@ -76,6 +77,7 @@ LLM_SECRET_KEYS = frozenset({
     "LMSTUDIO_API_KEY",
     "AZURE_SPEECH_KEY",
     "AZURE_TTS_KEY",
+    "XAI_API_KEY",
 })
 
 _TOOL_ONLY_STRIP_KEYS = frozenset({
@@ -400,7 +402,20 @@ _SYNC_POLICIES = ("local", "synced", "shared")
 _HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 # repos[] slugs look like "org/app"; ".." is forbidden (no path escapes).
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
-_EXEC_KEYS = frozenset({"owner", "failover", "lease_sec"})
+_EXEC_KEYS = frozenset({
+    "owner",
+    "failover",
+    "lease_sec",
+    "allow_guest_local",
+    "allow_host_git",
+    "container_net",
+    "container_pids_limit",
+    "container_memory",
+    "container_cpus",
+})
+_CONTAINER_NET_MODES = ("none", "bridge")
+_CONTAINER_MEM_RE = re.compile(r"^[1-9][0-9]{0,6}[bkmgBKMG]?$")
+_CONTAINER_CPUS_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 # Read fallback when workspace.json execution is present but unparsable.
 _EXEC_FALLBACK = {"failover": "none", "lease_sec": 45}
 
@@ -534,6 +549,44 @@ def _validate_execution(value) -> dict:
                 "execution.lease_sec must be an int in [15, 3600]: "
                 f"{lease!r}")
         out["lease_sec"] = lease
+    for flag in ("allow_guest_local", "allow_host_git"):
+        if flag in value:
+            raw = value[flag]
+            if not isinstance(raw, bool):
+                raise ValueError(f"execution.{flag} must be a bool: {raw!r}")
+            out[flag] = raw
+    if "container_net" in value:
+        net = value["container_net"]
+        if net is None or (isinstance(net, str) and not net.strip()):
+            pass
+        elif isinstance(net, str) and net.strip().lower() in _CONTAINER_NET_MODES:
+            out["container_net"] = net.strip().lower()
+        else:
+            raise ValueError(
+                f"execution.container_net must be none|bridge: {net!r}")
+    if "container_pids_limit" in value:
+        pids = value["container_pids_limit"]
+        if isinstance(pids, bool) or not isinstance(pids, int) \
+                or not (16 <= pids <= 65536):
+            raise ValueError(
+                "execution.container_pids_limit must be an int in [16, 65536]: "
+                f"{pids!r}")
+        out["container_pids_limit"] = pids
+    if "container_memory" in value:
+        mem = value["container_memory"]
+        if isinstance(mem, str) and _CONTAINER_MEM_RE.match(mem.strip()):
+            out["container_memory"] = mem.strip()
+        else:
+            raise ValueError(
+                f"invalid execution.container_memory: {mem!r}")
+    if "container_cpus" in value:
+        cpus = value["container_cpus"]
+        if isinstance(cpus, bool) or not isinstance(cpus, (int, float, str)):
+            raise ValueError(f"invalid execution.container_cpus: {cpus!r}")
+        s_cpus = str(cpus).strip()
+        if not _CONTAINER_CPUS_RE.match(s_cpus) or float(s_cpus) <= 0 or float(s_cpus) > 64:
+            raise ValueError(f"invalid execution.container_cpus: {cpus!r}")
+        out["container_cpus"] = s_cpus
     return out
 
 
@@ -625,6 +678,43 @@ def _read_execution(value) -> tuple[dict, bool]:
             out["lease_sec"] = lease
         else:
             out["lease_sec"] = 45
+            err = True
+    for flag in ("allow_guest_local", "allow_host_git"):
+        if flag in value:
+            raw = value[flag]
+            if isinstance(raw, bool):
+                out[flag] = raw
+            else:
+                out[flag] = False
+                err = True
+    if "container_net" in value:
+        net = value["container_net"]
+        if isinstance(net, str) and net.strip().lower() in _CONTAINER_NET_MODES:
+            out["container_net"] = net.strip().lower()
+        elif net not in (None, ""):
+            out["container_net"] = "none"
+            err = True
+    if "container_pids_limit" in value:
+        pids = value["container_pids_limit"]
+        if isinstance(pids, int) and not isinstance(pids, bool) and 16 <= pids <= 65536:
+            out["container_pids_limit"] = pids
+        else:
+            err = True
+    if "container_memory" in value:
+        mem = value["container_memory"]
+        if isinstance(mem, str) and _CONTAINER_MEM_RE.match(mem.strip()):
+            out["container_memory"] = mem.strip()
+        else:
+            err = True
+    if "container_cpus" in value:
+        cpus = value["container_cpus"]
+        if not isinstance(cpus, bool) and isinstance(cpus, (int, float, str)):
+            s_cpus = str(cpus).strip()
+            if _CONTAINER_CPUS_RE.match(s_cpus) and 0 < float(s_cpus) <= 64:
+                out["container_cpus"] = s_cpus
+            else:
+                err = True
+        else:
             err = True
     return out, err
 
@@ -1419,6 +1509,7 @@ class Workspace:
             "store.db",
             "identity.json",
             "config.json",
+            "docs",
         )
         return any((host_dir / m).exists() for m in markers)
 
@@ -1626,7 +1717,7 @@ class Workspace:
     def browser_profile(self) -> str:
         """Host browser session profile name for this workspace."""
         val = str(_read_meta(self.dir).get("browser_profile") or "").strip()
-        return val or "default"
+        return val or (self.id if self.dir != self.host.dir else "default")
 
     @property
     def run(self) -> Path:
@@ -2023,6 +2114,12 @@ def denied_paths(ws: Workspace, env: Mapping[str, str] | None = None) -> list[Pa
         host.clients,
         ws.secrets,
         ws.members,
+        host.providers,
+        host.browser,
+        ws.dir / "mcp.json",
+        ws.config,
+        ws.workspace_file,
+        ws.store_db,
     ]
 
 

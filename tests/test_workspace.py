@@ -356,11 +356,24 @@ class TestLifecycle(unittest.TestCase):
             self.assertEqual(ws.delegates, ws.dir / "run" / "delegates")
             self.assertEqual(ws.procs, ws.dir / "run" / "procs")
             self.assertEqual(ws.domain("run"), ws.run)
-            self.assertEqual(ws.browser_profile, "default")
+            self.assertEqual(ws.browser_profile, "a")
             meta = json.loads(ws.workspace_file.read_text(encoding="utf-8"))
             meta["browser_profile"] = "work-profile"
             ws.workspace_file.write_text(json.dumps(meta), encoding="utf-8")
             self.assertEqual(ws.browser_profile, "work-profile")
+
+    def test_browser_profile_per_workspace_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            default_ws = host.create("default")
+            self.assertEqual(default_ws.browser_profile, "default")
+            work_ws = host.create("work")
+            self.assertEqual(work_ws.browser_profile, "work")
+            import json as _json
+            meta = _json.loads(work_ws.workspace_file.read_text(encoding="utf-8"))
+            meta["browser_profile"] = "explicit-override"
+            work_ws.workspace_file.write_text(_json.dumps(meta), encoding="utf-8")
+            self.assertEqual(work_ws.browser_profile, "explicit-override")
 
     def test_init_writes_and_reloads_meta(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1496,3 +1509,60 @@ class TestWorkspaceSyncHostsValidation(unittest.TestCase):
             self.assertEqual(good.sync_hosts, ("ok-1",))
             self.assertFalse(good.policy_error)
             self.assertTrue(good.allows_device("ok-1"))
+
+
+class TestW20BHardening(unittest.TestCase):
+    def test_legacy_root_detects_docs_marker(self):
+        import tempfile
+        from agents_workspace.workspace import Workspace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertFalse(Workspace._is_legacy_root(root))
+            (root / "docs").mkdir()
+            self.assertTrue(Workspace._is_legacy_root(root))
+
+    def test_legacy_root_workspaces_dir_wins(self):
+        from agents_workspace.workspace import Workspace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            (root / "workspaces").mkdir()
+            self.assertFalse(Workspace._is_legacy_root(root))
+
+    def test_infra_secret_keys_expanded(self):
+        from agents_workspace.workspace import INFRA_SECRET_KEYS, LLM_SECRET_KEYS
+        self.assertIn("DISCORD_BOT_TOKEN", INFRA_SECRET_KEYS)
+        self.assertIn("XAI_API_KEY", LLM_SECRET_KEYS)
+
+    def test_denied_paths_expanded(self):
+        from agents_workspace import denied_paths
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Host.open(tmp).workspace("a")
+            denied = denied_paths(ws)
+            for path in (
+                ws.host.providers,
+                ws.host.browser,
+                ws.dir / "mcp.json",
+                ws.config,
+                ws.workspace_file,
+                ws.store_db,
+            ):
+                self.assertIn(path, denied)
+            # pre-existing entries intact
+            for path in (
+                ws.host.keys, ws.host.secrets, ws.host.mcp_json,
+                ws.host.agents_json, ws.host.logs, ws.host.clients,
+                ws.secrets, ws.members,
+            ):
+                self.assertIn(path, denied)
+
+    def test_env_strips_new_secret_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Host.open(tmp).workspace("a")
+            child = ws.env({
+                "DISCORD_BOT_TOKEN": "discord-secret",
+                "XAI_API_KEY": "xai-secret",
+                "PATH": os.environ.get("PATH", ""),
+            }, role="tool")
+            self.assertNotIn("DISCORD_BOT_TOKEN", child)
+            self.assertNotIn("XAI_API_KEY", child)
