@@ -1390,7 +1390,8 @@ class TestFailClosedPolicyModel(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             host = Host.open(tmp)
-            host.dir.mkdir(parents=True, exist_ok=True)
+            host.keys.mkdir(parents=True, exist_ok=True)
+            (host.keys / "host.ed25519").write_bytes(b"")
             seen = {}
 
             def fake_run(cmd, **kw):
@@ -1404,6 +1405,17 @@ class TestFailClosedPolicyModel(unittest.TestCase):
             self.assertEqual(env["AGENTS_KEYS_DIR"], str(host.keys))
             self.assertNotEqual(
                 env["AGENTS_HOST_DIR"], str(Path.home() / ".agents"))
+            self.assertTrue(hid.startswith("host_"))
+
+    def test_host_id_skips_agents_keys_subprocess_when_key_absent(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.dir.mkdir(parents=True, exist_ok=True)
+            with patch("subprocess.run") as run_mock:
+                hid = host.host_id()
+            run_mock.assert_not_called()
             self.assertTrue(hid.startswith("host_"))
 
     def test_sync_node_id(self):

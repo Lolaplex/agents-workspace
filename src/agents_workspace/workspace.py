@@ -2143,8 +2143,11 @@ def _agents_keys_did(host: Host) -> str:
     never reads raw ``.ed25519`` bytes. The child env is pinned to THIS
     host (``AGENTS_HOST_DIR``/``AGENTS_KEYS_DIR``) so an isolated
     ``Host(tmp)`` can never leak the real ``~/.agents`` host DID.
-    Returns "" when the package or a host key is unavailable.
+    Returns "" without spawning a subprocess when ``<host>/keys/host.ed25519``
+    does not exist, or when the package is unavailable.
     """
+    if not (host.keys / "host.ed25519").is_file():
+        return ""
     env = {
         **os.environ,
         ENV_HOST_DIR: str(host.dir),
