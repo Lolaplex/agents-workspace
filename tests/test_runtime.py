@@ -183,3 +183,225 @@ class TestDeleteStopsContainer(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+def _shared_ws(tmp, ws_id="sh", isolation="", execution=None):
+    from dataclasses import replace
+    ws = _ws(tmp, ws_id, isolation)
+    ws = replace(ws, sync_policy="shared", execution=execution or {})
+    return ws
+
+
+class TestDockerTimeout(unittest.TestCase):
+    def test_timeout_passed_to_subprocess(self):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen.update(kw)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with patch.object(runtime.subprocess, "run", fake_run):
+            runtime._docker("ps")
+        self.assertEqual(seen.get("timeout"), 15.0)
+
+    def test_custom_timeout(self):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen.update(kw)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with patch.object(runtime.subprocess, "run", fake_run):
+            runtime._docker("ps", timeout=3.5)
+        self.assertEqual(seen.get("timeout"), 3.5)
+
+
+class TestPassthroughGitBlocking(unittest.TestCase):
+    ENV = {
+        "GH_TOKEN": "pat",
+        "GITHUB_TOKEN": "pat2",
+        "GIT_AUTHOR_NAME": "x",
+        "GIT_COMMITTER_EMAIL": "x@y",
+        "OPENAI_API_KEY": "ok",
+    }
+
+    def test_default_allows_git(self):
+        keys = runtime._passthrough_keys(self.ENV)
+        for k in ("GH_TOKEN", "GITHUB_TOKEN", "GIT_AUTHOR_NAME", "GIT_COMMITTER_EMAIL"):
+            self.assertIn(k, keys)
+
+    def test_guest_blocks_git(self):
+        keys = runtime._passthrough_keys(self.ENV, allow_host_git=False)
+        for k in ("GH_TOKEN", "GITHUB_TOKEN", "GIT_AUTHOR_NAME", "GIT_COMMITTER_EMAIL"):
+            self.assertNotIn(k, keys)
+        self.assertIn("OPENAI_API_KEY", keys)
+
+
+class TestContainerHardening(unittest.TestCase):
+    def _run_args(self, ws, env=None):
+        calls = []
+
+        def fake_docker(*args, **kw):
+            calls.append(args)
+            if args[0] == "inspect":
+                return subprocess.CompletedProcess(args, 1, "", "")
+            return subprocess.CompletedProcess(args, 0, "ok", "")
+
+        with patch.object(runtime, "docker_bin", return_value="docker"), \
+                patch.object(runtime, "_docker", side_effect=fake_docker):
+            runtime.ensure_container(ws, env=env if env is not None else {})
+        return [c for c in calls if c[0] == "run"][0]
+
+    def test_resource_limits_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            args = self._run_args(ws)
+            self.assertIn("--pids-limit=256", args)
+            self.assertIn("--memory=512m", args)
+            self.assertIn("--cpus=1", args)
+
+    def test_resource_limits_override(self):
+        from dataclasses import replace
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            ws = replace(ws, execution={
+                "container_pids_limit": "64",
+                "container_memory": "1g",
+                "container_cpus": "2",
+            })
+            args = self._run_args(ws)
+            self.assertIn("--pids-limit=64", args)
+            self.assertIn("--memory=1g", args)
+            self.assertIn("--cpus=2", args)
+
+    def test_network_none_explicit(self):
+        from dataclasses import replace
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            ws = replace(ws, execution={"container_net": "none"})
+            args = self._run_args(ws)
+            self.assertIn("--network=none", args)
+
+    def test_network_env_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            args = self._run_args(ws, env={"AGENTS_WS_CONTAINER_NET": "none"})
+            self.assertIn("--network=none", args)
+
+    def test_shared_workspace_defaults_network_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _shared_ws(tmp, isolation="container")
+            args = self._run_args(ws)
+            self.assertIn("--network=none", args)
+
+    def test_shared_workspace_explicit_bridge_keeps_network(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _shared_ws(tmp, isolation="container",
+                            execution={"container_net": "bridge"})
+            args = self._run_args(ws)
+            self.assertNotIn("--network=none", args)
+
+    def test_solo_workspace_keeps_network(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            args = self._run_args(ws)
+            self.assertNotIn("--network=none", args)
+
+
+class TestGuestExecution(unittest.TestCase):
+    def test_is_sandboxed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local = _ws(tmp)
+            self.assertFalse(runtime.is_sandboxed(local))
+            cont = _ws(tmp, isolation="container")
+            self.assertTrue(runtime.is_sandboxed(cont))
+
+    def test_guest_allowed_in_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            ok, reason = runtime.guest_execution_allowed(ws)
+            self.assertTrue(ok)
+            self.assertEqual(reason, "")
+
+    def test_guest_denied_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp)
+            ok, reason = runtime.guest_execution_allowed(ws)
+            self.assertFalse(ok)
+            self.assertIn("isolation=container", reason)
+
+    def test_guest_local_optin_requires_strict_approval(self):
+        import json
+        from dataclasses import replace
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp)
+            ws = replace(ws, execution={"allow_guest_local": True})
+            ok, _ = runtime.guest_execution_allowed(ws)
+            self.assertFalse(ok)
+            ws.config.write_text(
+                json.dumps({"approval": {"mode": "strict"}}), encoding="utf-8"
+            )
+            ok, reason = runtime.guest_execution_allowed(ws)
+            self.assertTrue(ok)
+            self.assertEqual(reason, "")
+
+    def test_shared_isolation_env_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _shared_ws(tmp)
+            env = {"AGENTS_WS_DEFAULT_SHARED_ISOLATION": "container"}
+            self.assertEqual(runtime.isolation_of(ws, env), "container")
+            self.assertTrue(runtime.is_sandboxed(ws, env))
+            solo = _ws(tmp)
+            self.assertEqual(runtime.isolation_of(solo, env), "local")
+
+    def test_manifest_isolation_wins_over_shared_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _shared_ws(tmp, isolation="container")
+            self.assertEqual(runtime.isolation_of(ws, {}), "container")
+
+
+def _container_spawn_capture(ws, env):
+    captured = {}
+
+    def fake_popen(cmd, **kw):
+        captured["cmd"] = cmd
+
+        class _P:
+            def communicate(self, timeout=None):
+                return "", ""
+
+        return _P()
+
+    def fake_docker(*args, **kw):
+        return subprocess.CompletedProcess(args, 0, "true", "")
+
+    with patch.object(runtime, "docker_bin", return_value="docker"), \
+            patch.object(runtime, "_docker", side_effect=fake_docker), \
+            patch.object(runtime.subprocess, "Popen", fake_popen):
+        runtime.spawn(ws, ["echo", "hi"], env, merge=False)
+    return captured["cmd"]
+
+
+class TestSpawnGuestGit(unittest.TestCase):
+    def test_shared_spawn_strips_git_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _shared_ws(tmp, isolation="container")
+            env = {"GH_TOKEN": "pat", "GIT_AUTHOR_NAME": "x", "OPENAI_API_KEY": "k"}
+            cmd = _container_spawn_capture(ws, env)
+            self.assertNotIn("GH_TOKEN", cmd)
+            self.assertNotIn("GIT_AUTHOR_NAME", cmd)
+            self.assertIn("OPENAI_API_KEY", cmd)
+
+    def test_shared_spawn_allow_host_git_optin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _shared_ws(tmp, isolation="container",
+                            execution={"allow_host_git": True})
+            cmd = _container_spawn_capture(ws, {"GH_TOKEN": "pat"})
+            self.assertIn("GH_TOKEN", cmd)
+
+    def test_solo_spawn_keeps_git_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            cmd = _container_spawn_capture(ws, {"GH_TOKEN": "pat"})
+            self.assertIn("GH_TOKEN", cmd)
