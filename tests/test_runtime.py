@@ -405,3 +405,90 @@ class TestSpawnGuestGit(unittest.TestCase):
             ws = _ws(tmp, isolation="container")
             cmd = _container_spawn_capture(ws, {"GH_TOKEN": "pat"})
             self.assertIn("GH_TOKEN", cmd)
+
+
+class TestDockerReady(unittest.TestCase):
+    def setUp(self):
+        runtime.clear_docker_ready_cache()
+
+    def tearDown(self):
+        runtime.clear_docker_ready_cache()
+
+    def test_no_docker_binary_is_false(self):
+        with patch.object(runtime, "docker_bin", return_value=None):
+            self.assertFalse(runtime.docker_ready(cache_ttl=0))
+
+    def test_info_rc0_is_true(self):
+        def fake(*args, **kw):
+            return subprocess.CompletedProcess(args, 0, "24.0.0", "")
+        with patch.object(runtime, "docker_bin", return_value="docker"), \
+                patch.object(runtime, "_docker", side_effect=fake):
+            self.assertTrue(runtime.docker_ready(cache_ttl=0))
+
+    def test_info_rc_nonzero_is_false(self):
+        def fake(*args, **kw):
+            return subprocess.CompletedProcess(args, 1, "", "boom")
+        with patch.object(runtime, "docker_bin", return_value="docker"), \
+                patch.object(runtime, "_docker", side_effect=fake):
+            self.assertFalse(runtime.docker_ready(cache_ttl=0))
+
+    def test_timeout_is_false(self):
+        def fake(*args, **kw):
+            raise subprocess.TimeoutExpired(cmd="docker", timeout=2)
+        with patch.object(runtime, "docker_bin", return_value="docker"), \
+                patch.object(runtime, "_docker", side_effect=fake):
+            self.assertFalse(runtime.docker_ready(cache_ttl=0))
+
+    def test_oserror_is_false(self):
+        def fake(*args, **kw):
+            raise OSError("no such file")
+        with patch.object(runtime, "docker_bin", return_value="docker"), \
+                patch.object(runtime, "_docker", side_effect=fake):
+            self.assertFalse(runtime.docker_ready(cache_ttl=0))
+
+    def test_cache_hit_skips_probe(self):
+        calls = []
+
+        def fake(*args, **kw):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "24.0.0", "")
+
+        with patch.object(runtime, "docker_bin", return_value="docker"), \
+                patch.object(runtime, "_docker", side_effect=fake):
+            self.assertTrue(runtime.docker_ready(cache_ttl=60))
+            self.assertTrue(runtime.docker_ready(cache_ttl=60))
+        self.assertEqual(len(calls), 1)
+
+    def test_cache_keyed_on_docker_host(self):
+        calls = []
+
+        def fake(*args, **kw):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "24.0.0", "")
+
+        with patch.object(runtime, "docker_bin", return_value="docker"), \
+                patch.object(runtime, "_docker", side_effect=fake), \
+                patch.dict(os.environ, {"DOCKER_HOST": "tcp://a:2375"}):
+            runtime.docker_ready(cache_ttl=60)
+        with patch.object(runtime, "docker_bin", return_value="docker"), \
+                patch.object(runtime, "_docker", side_effect=fake), \
+                patch.dict(os.environ, {"DOCKER_HOST": "tcp://b:2375"}):
+            runtime.docker_ready(cache_ttl=60)
+        self.assertEqual(len(calls), 2)
+
+
+class TestDefaultSharedIsolation(unittest.TestCase):
+    def test_defaults_to_local(self):
+        self.assertEqual(runtime.default_shared_isolation({}), "local")
+
+    def test_container_opt_in(self):
+        env = {"AGENTS_WS_DEFAULT_SHARED_ISOLATION": "container"}
+        self.assertEqual(runtime.default_shared_isolation(env), "container")
+
+    def test_case_insensitive(self):
+        env = {"AGENTS_WS_DEFAULT_SHARED_ISOLATION": "Container"}
+        self.assertEqual(runtime.default_shared_isolation(env), "container")
+
+    def test_other_values_stay_local(self):
+        env = {"AGENTS_WS_DEFAULT_SHARED_ISOLATION": "yes"}
+        self.assertEqual(runtime.default_shared_isolation(env), "local")
