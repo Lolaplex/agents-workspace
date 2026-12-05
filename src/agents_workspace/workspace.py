@@ -408,11 +408,18 @@ _EXEC_KEYS = frozenset({
     "lease_sec",
     "allow_guest_local",
     "allow_host_git",
+    "guest_mode",
     "container_net",
     "container_pids_limit",
     "container_memory",
     "container_cpus",
 })
+# execution.guest_mode (klanker#176): "" inherits the default policy
+# (container sandbox or explicit allow_guest_local+strict opt-in),
+# "sync_only" hard-disables guest execution even under isolation=container,
+# "container" pins guest turns to the container sandbox, "local_strict"
+# opts into local guest execution provided approval.mode=strict.
+_GUEST_MODES = ("", "sync_only", "container", "local_strict")
 _CONTAINER_NET_MODES = ("none", "bridge")
 _CONTAINER_MEM_RE = re.compile(r"^[1-9][0-9]{0,6}[bkmgBKMG]?$")
 _CONTAINER_CPUS_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
@@ -555,6 +562,16 @@ def _validate_execution(value) -> dict:
             if not isinstance(raw, bool):
                 raise ValueError(f"execution.{flag} must be a bool: {raw!r}")
             out[flag] = raw
+    if "guest_mode" in value:
+        mode = value["guest_mode"]
+        if mode is None or (isinstance(mode, str) and not mode.strip()):
+            pass  # empty clears
+        elif isinstance(mode, str) and mode.strip() in _GUEST_MODES and mode.strip():
+            out["guest_mode"] = mode.strip()
+        else:
+            raise ValueError(
+                "execution.guest_mode must be "
+                "sync_only|container|local_strict: " f"{mode!r}")
     if "container_net" in value:
         net = value["container_net"]
         if net is None or (isinstance(net, str) and not net.strip()):
@@ -687,6 +704,13 @@ def _read_execution(value) -> tuple[dict, bool]:
             else:
                 out[flag] = False
                 err = True
+    if "guest_mode" in value:
+        mode = value["guest_mode"]
+        if isinstance(mode, str) and mode.strip() in _GUEST_MODES:
+            if mode.strip():
+                out["guest_mode"] = mode.strip()
+        elif mode not in (None, ""):
+            err = True  # malformed read degrades to "" (default policy)
     if "container_net" in value:
         net = value["container_net"]
         if isinstance(net, str) and net.strip().lower() in _CONTAINER_NET_MODES:
@@ -717,6 +741,78 @@ def _read_execution(value) -> tuple[dict, bool]:
         else:
             err = True
     return out, err
+
+
+# Key inside a host_paths.json workspace bucket holding the attached
+# folder list — "@" can never start a valid repo slug, so the namespaces
+# never collide, and read_host_paths drops non-string values anyway.
+HOST_PATHS_FOLDERS_KEY = "@folders"
+
+_DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:[/\\]?$")
+
+
+def _is_fs_root(path: str) -> bool:
+    """True for filesystem roots: ``/``, ``\\`` or a bare drive root."""
+    norm = os.path.normpath(path)
+    if norm in ("/", "\\", os.sep):
+        return True
+    return bool(_DRIVE_ROOT_RE.match(norm) or _DRIVE_ROOT_RE.match(path.strip()))
+
+
+def validate_folder_path(raw) -> str:
+    """Strict write-side validation for one attached folder path.
+
+    Strips whitespace, rejects non-strings, empties, null bytes and
+    filesystem roots; returns the normalized absolute path."""
+    if not isinstance(raw, str):
+        raise ValueError(f"folder path must be a string: {raw!r}")
+    clean = raw.strip()
+    if not clean:
+        raise ValueError("folder path must be non-empty")
+    if "\x00" in clean:
+        raise ValueError(f"folder path contains null bytes: {raw!r}")
+    if _is_fs_root(clean):
+        raise ValueError(f"folder path must not be a filesystem root: {raw!r}")
+    return os.path.normpath(os.path.abspath(os.path.expanduser(clean)))
+
+
+def validate_folders(folders) -> list[str]:
+    """Validate a folder list: order-preserving dedupe of validated paths."""
+    if folders is None:
+        return []
+    if isinstance(folders, (str, bytes)) or not isinstance(folders, (list, tuple)):
+        raise ValueError(
+            f"folders must be a list of paths, got {type(folders).__name__}")
+    out: list[str] = []
+    for item in folders:
+        norm = validate_folder_path(item)
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
+def workspace_folders(host_dir_path, ws_id: str) -> list[str]:
+    """Read attached folders straight from ``<host>/host_paths.json``."""
+    data = _json_dict(_path(str(host_dir_path)) / "host_paths.json")
+    bucket = data.get((ws_id or "").strip())
+    if not isinstance(bucket, Mapping):
+        return []
+    raw = bucket.get(HOST_PATHS_FOLDERS_KEY)
+    if not isinstance(raw, list):
+        return []
+    return [str(p) for p in raw if isinstance(p, str) and p.strip()]
+
+
+def effective_workdir_lock(ws: "Workspace") -> bool:
+    """Effective workdir lock (klanker#176): always ``True`` for shared
+    workspaces — guests must never redirect execution outside the
+    workspace root — otherwise the stored ``workdir_lock`` flag."""
+    if getattr(ws, "sync_policy", "") == "shared":
+        return True
+    try:
+        return _read_meta(ws.dir).get("workdir_lock") is True
+    except Exception:  # noqa: BLE001 - unreadable meta means unlocked
+        return False
 
 
 def _ownership_from_meta(meta: Mapping) -> dict:
@@ -965,6 +1061,48 @@ class Host:
                 return Path(val).expanduser()
         return None
 
+    # --- host-local attached folders (host_paths.json, never synced) ----
+
+    def get_folders(self, ws_id: str) -> list[str]:
+        """Host-local attached folders for ``ws_id`` (klanker#175).
+
+        Stored under the ``@folders`` key of the workspace bucket in
+        ``host_paths.json`` — a key shape no repo slug can ever collide
+        with, invisible to ``read_host_paths`` (non-string values drop).
+        Corrupt shapes read as empty."""
+        data = _json_dict(self.host_paths)
+        bucket = data.get((ws_id or "").strip())
+        if not isinstance(bucket, Mapping):
+            return []
+        raw = bucket.get(HOST_PATHS_FOLDERS_KEY)
+        if not isinstance(raw, list):
+            return []
+        return [str(p) for p in raw if isinstance(p, str) and p.strip()]
+
+    def set_folders(self, ws_id: str, folders) -> Path:
+        """Validate + persist host-local attached folders for ``ws_id``.
+
+        Write-side strict: strips whitespace, dedupes preserving order,
+        rejects non-string/empty entries, null bytes and filesystem roots
+        (``/`` or ``C:\\``); stores normalized absolute paths. An empty
+        list clears the key. Never touches repo-slug keys."""
+        clean_ws = (ws_id or "").strip()
+        if not clean_ws:
+            raise ValueError("set_folders requires a workspace id")
+        validated = validate_folders(folders)
+        data = _json_dict(self.host_paths)
+        existing = data.get(clean_ws)
+        bucket = dict(existing) if isinstance(existing, Mapping) else {}
+        if validated:
+            bucket[HOST_PATHS_FOLDERS_KEY] = validated
+        else:
+            bucket.pop(HOST_PATHS_FOLDERS_KEY, None)
+        if bucket:
+            data[clean_ws] = bucket
+        else:
+            data.pop(clean_ws, None)
+        return _atomic_json_write(self.host_paths, data)
+
     # --- workspaces ----------------------------------------------------
 
     def workspace(self, ws_id: str, *, env: Mapping[str, str] | None = None) -> "Workspace":
@@ -1181,6 +1319,7 @@ class Host:
         workdir: str | None = _UNSET,
         workdir_lock: bool | None = None,
         browser_profile: str | None = _UNSET,
+        isolation: str | None = _UNSET,
         sync_policy: str | None = _UNSET,
         sync_hosts: list | tuple | None = _UNSET,
         default_host: str | None = _UNSET,
@@ -1226,6 +1365,15 @@ class Host:
                 meta.pop("browser_profile", None)
             else:
                 meta["browser_profile"] = str(browser_profile).strip()
+        if isolation is not _UNSET:
+            if isolation is None or not str(isolation).strip():
+                meta.pop("isolation", None)
+            else:
+                clean_iso = str(isolation).strip().lower()
+                if clean_iso not in ("local", "container"):
+                    raise ValueError(
+                        f"isolation must be local|container: {isolation!r}")
+                meta["isolation"] = clean_iso
         if sync_policy is not _UNSET:
             if sync_policy is None or not str(sync_policy).strip():
                 meta.pop("sync_policy", None)
@@ -2020,8 +2168,26 @@ class Workspace:
         else:
             out[ENV_WORKSPACE] = self.id
         out[ENV_WORKDIR] = str(workdir_p)
-        if meta.get("workdir_lock") is True:
+        if meta.get("workdir_lock") is True or self.sync_policy == "shared":
+            # shared workspaces are always locked (klanker#176): guests
+            # must never redirect execution outside the workspace root.
             out["AGENTS_WORKDIR_LOCK"] = "1"
+        # Host-local attached folders join the workdir allowlist so turns
+        # may read/write them without weakening the lock (klanker#175).
+        try:
+            attached = self.host.get_folders(self.id) if self.host else []
+        except Exception:  # noqa: BLE001 - unreadable host_paths is no folders
+            attached = []
+        if attached:
+            existing = [
+                part.strip()
+                for part in str(out.get("AGENTS_WORKDIR_ALLOW") or "").split(os.pathsep)
+                if part.strip()
+            ]
+            for folder in attached:
+                if folder not in existing:
+                    existing.append(folder)
+            out["AGENTS_WORKDIR_ALLOW"] = os.pathsep.join(existing)
         if persona:
             out["AGENTS_PERSONA"] = persona
         host = self.host

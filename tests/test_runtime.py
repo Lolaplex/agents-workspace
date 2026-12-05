@@ -492,3 +492,220 @@ class TestDefaultSharedIsolation(unittest.TestCase):
     def test_other_values_stay_local(self):
         env = {"AGENTS_WS_DEFAULT_SHARED_ISOLATION": "yes"}
         self.assertEqual(runtime.default_shared_isolation(env), "local")
+
+
+class TestMountedFolders(unittest.TestCase):
+    """klanker#175: attached folders bind-mounted into ws containers."""
+
+    def test_empty_without_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            self.assertEqual(runtime.mounted_folders(ws, env={}), [])
+
+    def test_maps_folder_to_work_slug(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            folder = Path(tmp) / "shared-docs"
+            folder.mkdir()
+            ws.host.set_folders(ws.id, [str(folder)])
+            mounts = runtime.mounted_folders(ws, env={})
+            self.assertEqual(len(mounts), 1)
+            host_path, container_path = mounts[0]
+            self.assertEqual(Path(host_path), folder.resolve())
+            self.assertEqual(container_path, "/work/shared-docs")
+
+    def test_excludes_inside_ws_and_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            inside = ws.dir / "inner"
+            inside.mkdir(parents=True, exist_ok=True)
+            missing = Path(tmp) / "does-not-exist"
+            ws.host.set_folders(ws.id, [str(inside), str(missing)])
+            self.assertEqual(runtime.mounted_folders(ws, env={}), [])
+
+    def test_slug_collision_deduped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            d1 = Path(tmp) / "one" / "docs"
+            d2 = Path(tmp) / "two" / "docs"
+            d1.mkdir(parents=True)
+            d2.mkdir(parents=True)
+            ws.host.set_folders(ws.id, [str(d1), str(d2)])
+            mounts = runtime.mounted_folders(ws, env={})
+            self.assertEqual(len(mounts), 2)
+            paths = sorted(c for _, c in mounts)
+            self.assertEqual(paths, ["/work/docs", "/work/docs-2"])
+
+    def test_external_configured_workdir_mounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            ext = Path(tmp) / "external-work"
+            ext.mkdir()
+            ws.host.update_workspace(ws.id, workdir=str(ext))
+            ws = ws.host.workspace(ws.id)
+            mounts = runtime.mounted_folders(ws, env={})
+            self.assertEqual(len(mounts), 1)
+            self.assertEqual(mounts[0][1], "/work/external-work")
+
+    def test_default_workdir_inside_ws_not_mounted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            # ws.workdir is <ws>/work by default — inside ws.dir, no mount
+            self.assertEqual(runtime.mounted_folders(ws, env={}), [])
+
+
+class TestEnsureContainerMounts(unittest.TestCase):
+    def _fake_docker_rc1(self, calls):
+        def fake(*args, **kw):
+            calls.append(args)
+            if args[0] == "inspect":
+                return subprocess.CompletedProcess(args, 1, "", "")
+            return subprocess.CompletedProcess(args, 0, "ok", "")
+
+        return fake
+
+    def test_run_argv_contains_folder_mounts_and_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            folder = Path(tmp) / "shared-docs"
+            folder.mkdir()
+            ws.host.set_folders(ws.id, [str(folder)])
+            ws = ws.host.workspace(ws.id)
+            calls = []
+            with patch.object(runtime, "docker_bin", return_value="docker"), \
+                    patch.object(runtime, "_docker", side_effect=self._fake_docker_rc1(calls)):
+                runtime.ensure_container(ws, env={})
+            run_args = [c for c in calls if c[0] == "run"][0]
+            joined = " ".join(str(a) for a in run_args)
+            self.assertIn("/work/shared-docs", joined)
+            self.assertIn("klanker-ws-mounts=", joined)
+            self.assertIn("/ws", joined)
+
+    def test_no_extra_docker_calls_without_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            calls = []
+
+            def fake(*args, **kw):
+                calls.append(args)
+                # warm container already running
+                if args[0] == "inspect":
+                    return subprocess.CompletedProcess(args, 0, "true", "")
+                return subprocess.CompletedProcess(args, 0, "ok", "")
+
+            with patch.object(runtime, "docker_bin", return_value="docker"), \
+                    patch.object(runtime, "_docker", side_effect=fake):
+                runtime.ensure_container(ws, env={})
+            # exactly one inspect, no label probe, no run
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "inspect")
+
+    def test_warm_container_matching_label_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            folder = Path(tmp) / "shared-docs"
+            folder.mkdir()
+            ws.host.set_folders(ws.id, [str(folder)])
+            ws = ws.host.workspace(ws.id)
+            expected = runtime._mounts_hash(runtime.mounted_folders(ws, env={}))
+            calls = []
+
+            def fake(*args, **kw):
+                calls.append(args)
+                if args[0] == "inspect" and "State.Running" in args[2]:
+                    return subprocess.CompletedProcess(args, 0, "true", "")
+                if args[0] == "inspect":
+                    return subprocess.CompletedProcess(args, 0, expected, "")
+                return subprocess.CompletedProcess(args, 0, "ok", "")
+
+            with patch.object(runtime, "docker_bin", return_value="docker"), \
+                    patch.object(runtime, "_docker", side_effect=fake):
+                runtime.ensure_container(ws, env={})
+            self.assertFalse([c for c in calls if c[0] == "run"], "must not respawn")
+            self.assertFalse([c for c in calls if c[0] == "rm"], "must not remove")
+
+    def test_label_mismatch_recreates_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            folder = Path(tmp) / "shared-docs"
+            folder.mkdir()
+            ws.host.set_folders(ws.id, [str(folder)])
+            ws = ws.host.workspace(ws.id)
+            calls = []
+
+            def fake(*args, **kw):
+                calls.append(args)
+                if args[0] == "inspect" and "State.Running" in args[2]:
+                    return subprocess.CompletedProcess(args, 0, "true", "")
+                if args[0] == "inspect":
+                    # stale label from before the folder was attached
+                    return subprocess.CompletedProcess(args, 0, "stalehash", "")
+                return subprocess.CompletedProcess(args, 0, "ok", "")
+
+            with patch.object(runtime, "docker_bin", return_value="docker"), \
+                    patch.object(runtime, "_docker", side_effect=fake):
+                runtime.ensure_container(ws, env={})
+            kinds = [c[0] for c in calls]
+            self.assertIn("rm", kinds)
+            self.assertIn("run", kinds)
+
+
+class TestGuestModeExecution(unittest.TestCase):
+    """klanker#176: execution.guest_mode gates guest turns."""
+
+    def test_sync_only_blocks_even_in_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            ws.host.update_workspace(ws.id, execution={"guest_mode": "sync_only"})
+            ws = ws.host.workspace(ws.id)
+            from dataclasses import replace
+
+            ws = replace(ws, isolation="container")
+            ok, reason = runtime.guest_execution_allowed(ws, env={})
+            self.assertFalse(ok)
+            self.assertIn("sync_only", reason)
+
+    def test_container_mode_allowed_in_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp, isolation="container")
+            ws.host.update_workspace(ws.id, execution={"guest_mode": "container"})
+            ws = ws.host.workspace(ws.id)
+            from dataclasses import replace
+
+            ws = replace(ws, isolation="container")
+            ok, _ = runtime.guest_execution_allowed(ws, env={})
+            self.assertTrue(ok)
+
+    def test_local_strict_allows_with_strict_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp)
+            ws.host.update_workspace(ws.id, execution={"guest_mode": "local_strict"})
+            from agents_workspace import update_workspace_config
+
+            ws = ws.host.workspace(ws.id)
+            update_workspace_config(ws, {"approval": {"mode": "strict"}})
+            ws = ws.host.workspace(ws.id)
+            ok, _ = runtime.guest_execution_allowed(ws, env={})
+            self.assertTrue(ok)
+
+    def test_local_strict_denied_without_strict_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp)
+            ws.host.update_workspace(ws.id, execution={"guest_mode": "local_strict"})
+            ws = ws.host.workspace(ws.id)
+            ok, reason = runtime.guest_execution_allowed(ws, env={})
+            self.assertFalse(ok)
+            self.assertIn("isolation=container", reason)
+
+    def test_sync_only_blocked_even_with_allow_guest_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _ws(tmp)
+            ws.host.update_workspace(
+                ws.id, execution={"guest_mode": "sync_only", "allow_guest_local": True})
+            from agents_workspace import update_workspace_config
+
+            ws = ws.host.workspace(ws.id)
+            update_workspace_config(ws, {"approval": {"mode": "strict"}})
+            ws = ws.host.workspace(ws.id)
+            ok, _ = runtime.guest_execution_allowed(ws, env={})
+            self.assertFalse(ok)

@@ -11,7 +11,9 @@ The container is a dumb compute shell (``sleep infinity`` keep-alive, turns via
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -162,12 +164,24 @@ def guest_execution_allowed(
 ) -> tuple[bool, str]:
     """Whether a guest/member turn may execute in this workspace.
 
-    Allowed inside a container sandbox, or when the owner explicitly
-    opted in via ``execution.allow_guest_local`` together with
-    ``approval.mode=strict`` in the workspace config."""
+    ``execution.guest_mode=sync_only`` hard-disables guest execution even
+    inside a container sandbox (klanker#176). Otherwise allowed inside a
+    container sandbox, or when the owner explicitly opted in via
+    ``execution.allow_guest_local`` / ``guest_mode=local_strict`` together
+    with ``approval.mode=strict`` in the workspace config."""
+    execution = ws.execution or {}
+    if str(execution.get("guest_mode") or "") == "sync_only":
+        return (
+            False,
+            "guest execution is disabled (guest_mode=sync_only - guests "
+            "sync data and run turns on their own host)",
+        )
     if is_sandboxed(ws, env):
         return True, ""
-    if ws.execution.get("allow_guest_local") is True:
+    if (
+        execution.get("allow_guest_local") is True
+        or str(execution.get("guest_mode") or "") == "local_strict"
+    ):
         try:
             cfg = read_workspace_config(ws)
         except Exception:
@@ -268,6 +282,93 @@ def _container_name(ws: Workspace) -> str:
     return f"{LABEL}-{ws.id}"
 
 
+MOUNTS_LABEL = "klanker-ws-mounts"
+
+
+def _folder_slug(path: str, used: set[str]) -> str:
+    """Deterministic safe container-side name for one mounted folder."""
+    base = os.path.basename(os.path.normpath(path)) or "folder"
+    slug = re.sub(r"[^a-z0-9-]+", "-", base.lower()).strip("-")[:40].strip("-")
+    slug = slug or "folder"
+    cand = slug
+    n = 2
+    while cand in used:
+        cand = f"{slug}-{n}"
+        n += 1
+    used.add(cand)
+    return cand
+
+
+def mounted_folders(
+    ws: Workspace, env: Mapping[str, str] | None = None
+) -> list[tuple[str, str]]:
+    """Host-local attached folders mapped into the container (klanker#175).
+
+    Returns ``(host_path, /work/<slug>)`` pairs. Only folders that exist
+    on disk and sit OUTSIDE ``ws.dir`` mount — everything inside the
+    workspace already travels with the ``/ws`` mount, so a workspace with
+    no attached folders yields exactly the pre-folders container shape.
+    The configured workdir joins when it is a real external directory."""
+    del env  # resolution is purely workspace/host-local
+    try:
+        ws_root = os.path.normpath(str(ws.dir))
+    except Exception:
+        return []
+
+    def _usable(raw) -> str:
+        try:
+            norm = os.path.normpath(os.path.abspath(os.path.expanduser(str(raw))))
+        except Exception:
+            return ""
+        if not norm or "\x00" in norm:
+            return ""
+        # filesystem roots never mount
+        if os.path.normpath(norm) in ("/", "\\", os.sep):
+            return ""
+        if re.match(r"^[A-Za-z]:[/\\]?$", norm):
+            return ""
+        if norm == ws_root or norm.startswith(ws_root + os.sep):
+            return ""
+        if not os.path.isdir(norm):
+            return ""
+        return norm
+
+    candidates: list[str] = []
+    host = getattr(ws, "host", None)
+    if host is not None:
+        try:
+            for folder in host.get_folders(ws.id):
+                candidates.append(folder)
+        except Exception:
+            pass
+    try:
+        from .workspace import workspace_config
+
+        cfg_workdir = str(workspace_config(ws).get("workdir") or "").strip()
+    except Exception:
+        cfg_workdir = ""
+    for extra in (cfg_workdir, str(getattr(ws, "workdir", "") or "")):
+        if extra:
+            candidates.append(extra)
+
+    out: list[tuple[str, str]] = []
+    used: set[str] = set()
+    seen: set[str] = set()
+    for raw in candidates:
+        host_path = _usable(raw)
+        if not host_path or host_path in seen:
+            continue
+        seen.add(host_path)
+        out.append((host_path, f"/work/{_folder_slug(host_path, used)}"))
+    return out
+
+
+def _mounts_hash(mounts: list[tuple[str, str]]) -> str:
+    """Stable fingerprint of the mount set for the recreate label."""
+    blob = "|".join(sorted(f"{h}:{c}" for h, c in mounts))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
 def _docker(*args: str, timeout: float = 15.0) -> subprocess.CompletedProcess:
     return subprocess.run(
         [docker_bin() or "docker", *args],
@@ -293,7 +394,20 @@ def ensure_container(
             "docker binary is available"
         )
     name = _container_name(ws)
+    mounts = mounted_folders(ws, env)
     probe = _docker("inspect", "-f", "{{.State.Running}}", name)
+    if probe.returncode == 0 and mounts:
+        # Attached-folder changes cannot retro-fit a warm container —
+        # compare the mount fingerprint label and recreate on mismatch so
+        # newly added/removed folders take effect immediately (klanker#175).
+        # The extra inspect runs only when folders are actually attached.
+        lbl = _docker(
+            "inspect", "-f", '{{index .Config.Labels "' + MOUNTS_LABEL + '"}}', name
+        )
+        current = lbl.stdout.strip() if lbl.returncode == 0 else ""
+        if current != _mounts_hash(mounts):
+            _docker("rm", "-f", name)
+            probe = subprocess.CompletedProcess(probe.args, 1, "", "")
     if probe.returncode == 0:
         if probe.stdout.strip() == "true":
             return name
@@ -325,8 +439,14 @@ def ensure_container(
     ]
     if net_none:
         argv.append("--network=none")
+    if mounts:
+        argv += ["--label", f"{MOUNTS_LABEL}={_mounts_hash(mounts)}"]
     argv += [
         "-v", f"{_host_mount(ws, env)}:{CONTAINER_WS}",
+    ]
+    for host_path, container_path in mounts:
+        argv += ["-v", f"{_posix(host_path)}:{container_path}"]
+    argv += [
         "-w", _to_container_path(ws, _posix(workdir)),
         image_for(ws, env),
         "sleep", "infinity",

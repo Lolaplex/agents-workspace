@@ -1566,3 +1566,229 @@ class TestW20BHardening(unittest.TestCase):
             }, role="tool")
             self.assertNotIn("DISCORD_BOT_TOKEN", child)
             self.assertNotIn("XAI_API_KEY", child)
+
+
+class TestAttachedFolders(unittest.TestCase):
+    """klanker#175: host-local attached folders in host_paths.json."""
+
+    def test_set_get_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a")
+            folder = Path(tmp) / "shared-docs"
+            folder.mkdir()
+            host.set_folders("a", [str(folder)])
+            got = host.get_folders("a")
+            self.assertEqual(len(got), 1)
+            self.assertEqual(Path(got[0]), folder.resolve())
+
+    def test_dedupe_preserving_order_and_strip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a")
+            f1 = Path(tmp) / "f1"
+            f2 = Path(tmp) / "f2"
+            host.set_folders("a", [f"  {f1}  ", str(f2), str(f1)])
+            got = host.get_folders("a")
+            self.assertEqual(len(got), 2)
+            self.assertEqual(Path(got[0]), f1.resolve())
+            self.assertEqual(Path(got[1]), f2.resolve())
+
+    def test_empty_list_clears(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a")
+            host.set_folders("a", [str(Path(tmp) / "x")])
+            host.set_folders("a", [])
+            self.assertEqual(host.get_folders("a"), [])
+
+    def test_rejects_empty_null_and_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a")
+            for bad in ("", "   ", "x\x00y", "/"):
+                with self.assertRaises(ValueError, msg=repr(bad)):
+                    host.set_folders("a", [bad])
+            # bare drive roots are rejected on every platform
+            from agents_workspace.workspace import validate_folder_path
+
+            for root in ("C:\\", "C:/", "c:\\"):
+                with self.assertRaises(ValueError, msg=root):
+                    validate_folder_path(root)
+            with self.assertRaises(ValueError):
+                host.set_folders("a", "not-a-list")
+            with self.assertRaises(ValueError):
+                host.set_folders("a", [42])
+
+    def test_repo_keys_untouched_and_never_in_workspace_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            ws = host.create("a")
+            host.set_host_repo_path("org/app", str(Path(tmp) / "checkout"), ws_id="a")
+            host.set_folders("a", [str(Path(tmp) / "docs")])
+            # repo slug key survives folder writes and vice versa
+            self.assertEqual(
+                host.resolve_repo_path("org/app", ws_id="a"),
+                Path(str(Path(tmp) / "checkout")),
+            )
+            host.set_folders("a", [str(Path(tmp) / "docs2")])
+            self.assertEqual(
+                host.resolve_repo_path("org/app", ws_id="a"),
+                Path(str(Path(tmp) / "checkout")),
+            )
+            # read_host_paths never surfaces the @folders key
+            for bucket in host.read_host_paths().values():
+                self.assertNotIn("@folders", bucket)
+            # non-sync guarantee: nothing folder-shaped in workspace.json
+            meta = json.loads((ws.dir / "workspace.json").read_text(encoding="utf-8"))
+            self.assertNotIn("folders", meta)
+            self.assertNotIn("@folders", json.dumps(meta))
+
+    def test_workspace_folders_module_helper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a")
+            host.set_folders("a", [str(Path(tmp) / "d")])
+            from agents_workspace import workspace_folders
+
+            self.assertEqual(len(workspace_folders(tmp, "a")), 1)
+            self.assertEqual(workspace_folders(tmp, "missing"), [])
+
+
+class TestEffectiveWorkdirLock(unittest.TestCase):
+    """klanker#176: shared workspaces are always workdir-locked."""
+
+    def test_shared_forces_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a", sync_policy="shared")
+            ws = host.workspace("a")
+            from agents_workspace import effective_workdir_lock
+
+            self.assertTrue(effective_workdir_lock(ws))
+            child = ws.env({"PATH": os.environ.get("PATH", "")})
+            self.assertEqual(child.get("AGENTS_WORKDIR_LOCK"), "1")
+
+    def test_shared_lock_survives_explicit_unlock_patch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a", sync_policy="shared")
+            host.update_workspace("a", workdir_lock=False)
+            ws = host.workspace("a")
+            from agents_workspace import effective_workdir_lock
+
+            self.assertTrue(effective_workdir_lock(ws))
+            child = ws.env({"PATH": os.environ.get("PATH", "")})
+            self.assertEqual(child.get("AGENTS_WORKDIR_LOCK"), "1")
+
+    def test_local_default_unlocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            ws = host.create("a")
+            ws = host.workspace("a")
+            from agents_workspace import effective_workdir_lock
+
+            self.assertFalse(effective_workdir_lock(ws))
+            child = ws.env({"PATH": os.environ.get("PATH", "")})
+            self.assertNotEqual(child.get("AGENTS_WORKDIR_LOCK"), "1")
+
+    def test_local_explicit_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a")
+            host.update_workspace("a", workdir_lock=True)
+            ws = host.workspace("a")
+            from agents_workspace import effective_workdir_lock
+
+            self.assertTrue(effective_workdir_lock(ws))
+
+
+class TestFoldersInEnv(unittest.TestCase):
+    def test_env_allowlist_includes_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            ws = host.create("a")
+            folder = Path(tmp) / "attach-me"
+            folder.mkdir()
+            host.set_folders("a", [str(folder)])
+            ws = host.workspace("a")
+            child = ws.env({"PATH": os.environ.get("PATH", "")})
+            allow = child.get("AGENTS_WORKDIR_ALLOW") or ""
+            self.assertIn(str(folder.resolve()), allow.split(os.pathsep))
+
+    def test_env_allowlist_merges_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            ws = host.create("a")
+            folder = Path(tmp) / "attach-me"
+            folder.mkdir()
+            host.set_folders("a", [str(folder)])
+            ws = host.workspace("a")
+            child = ws.env({
+                "PATH": os.environ.get("PATH", ""),
+                "AGENTS_WORKDIR_ALLOW": str(Path(tmp) / "pre-existing"),
+            })
+            parts = (child.get("AGENTS_WORKDIR_ALLOW") or "").split(os.pathsep)
+            self.assertIn(str(Path(tmp) / "pre-existing"), parts)
+            self.assertIn(str(folder.resolve()), parts)
+
+    def test_no_folders_no_allow_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            ws = host.create("a")
+            child = ws.env({"PATH": os.environ.get("PATH", "")})
+            self.assertNotIn("AGENTS_WORKDIR_ALLOW", child)
+
+
+class TestIsolationPatch(unittest.TestCase):
+    def test_isolation_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a")
+            ws = host.update_workspace("a", isolation="container")
+            self.assertEqual(ws.isolation, "container")
+            ws = host.update_workspace("a", isolation="")
+            self.assertEqual(ws.isolation, "")
+
+    def test_isolation_invalid_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a")
+            with self.assertRaises(ValueError):
+                host.update_workspace("a", isolation="sandbox")
+
+
+class TestGuestModeValidation(unittest.TestCase):
+    """klanker#176: execution.guest_mode strict write / tolerant read."""
+
+    def test_valid_modes_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a")
+            for mode in ("sync_only", "container", "local_strict"):
+                ws = host.update_workspace("a", execution={"guest_mode": mode})
+                self.assertEqual(ws.execution.get("guest_mode"), mode)
+
+    def test_invalid_mode_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a")
+            with self.assertRaises(ValueError):
+                host.update_workspace("a", execution={"guest_mode": "yolo"})
+
+    def test_malformed_read_degrades_to_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            ws = host.create("a")
+            meta = json.loads((ws.dir / "workspace.json").read_text(encoding="utf-8"))
+            meta["execution"] = {"guest_mode": "yolo"}
+            (ws.dir / "workspace.json").write_text(json.dumps(meta), encoding="utf-8")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                ws2 = host.workspace("a")
+            self.assertNotIn("guest_mode", ws2.execution)
+            meta["execution"] = {"guest_mode": "sync_only", "allow_guest_local": True}
+            (ws.dir / "workspace.json").write_text(json.dumps(meta), encoding="utf-8")
+            ws3 = host.workspace("a")
+            self.assertEqual(ws3.execution.get("guest_mode"), "sync_only")
+            self.assertTrue(ws3.execution.get("allow_guest_local"))
