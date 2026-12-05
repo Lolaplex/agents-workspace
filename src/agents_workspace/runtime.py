@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
 import time
 from typing import Mapping
 
@@ -184,6 +185,58 @@ def guest_execution_allowed(
 def docker_bin() -> str | None:
     """docker CLI path or the socket-proxy'd shim name; None when absent."""
     return shutil.which("docker")
+
+
+# (docker_bin_path, DOCKER_HOST) -> (monotonic ts, ready) cache so frequent
+# /v1/host reads do not spawn a docker child process per request.
+_READY_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}
+_READY_LOCK = threading.Lock()
+
+
+def clear_docker_ready_cache() -> None:
+    """Drop all cached docker_ready probes (tests / config changes)."""
+    with _READY_LOCK:
+        _READY_CACHE.clear()
+
+
+def docker_ready(timeout: float = 2.0, *, cache_ttl: float = 10.0) -> bool:
+    """True when the docker daemon answers ``docker info``.
+
+    Returns ``False`` immediately when no docker binary is present.
+    The probe result is cached thread-safely for ``cache_ttl`` seconds,
+    keyed on the resolved binary plus ``DOCKER_HOST`` so a daemon swap
+    is not masked by a stale cache entry. ``cache_ttl <= 0`` bypasses
+    the cache."""
+    binary = docker_bin()
+    if binary is None:
+        return False
+    key = (binary, os.environ.get("DOCKER_HOST", ""))
+    now = time.monotonic()
+    if cache_ttl > 0:
+        with _READY_LOCK:
+            hit = _READY_CACHE.get(key)
+            if hit is not None and now - hit[0] < cache_ttl:
+                return hit[1]
+    ready = False
+    try:
+        out = _docker("info", "--format", "{{.ServerVersion}}", timeout=timeout)
+        ready = out.returncode == 0
+    except Exception:
+        ready = False
+    if cache_ttl > 0:
+        with _READY_LOCK:
+            _READY_CACHE[key] = (time.monotonic(), ready)
+    return ready
+
+
+def default_shared_isolation(env: Mapping[str, str] | None = None) -> str:
+    """``container`` when AGENTS_WS_DEFAULT_SHARED_ISOLATION=container, else local."""
+    if (
+        _env(env).get("AGENTS_WS_DEFAULT_SHARED_ISOLATION", "").strip().lower()
+        == "container"
+    ):
+        return "container"
+    return "local"
 
 
 def image_for(ws: Workspace, env: Mapping[str, str] | None = None) -> str:
