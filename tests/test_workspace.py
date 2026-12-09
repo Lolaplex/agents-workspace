@@ -47,13 +47,17 @@ class TestWorkspaceResolution(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 host.workspace(bad)
 
-    def test_first_start_creates_default(self):
+    def test_first_start_mints_unique_entry_workspace(self):
         with tempfile.TemporaryDirectory() as tmp:
             host = Host.open(tmp)
             ws = host.select_workspace()
-            self.assertEqual(ws.id, "default")
-            self.assertTrue((Path(tmp) / "workspaces" / "default" / "workspace.json").is_file())
-            self.assertTrue((Path(tmp) / "workspaces" / "default" / "personas" / "default" / "persona.json").is_file())
+            self.assertRegex(ws.id, r"^ws_[0-9a-f]{12}$")
+            self.assertNotEqual(ws.id, "default")
+            self.assertEqual(ws.label, "Default")
+            self.assertTrue((Path(tmp) / "workspaces" / ws.id / "workspace.json").is_file())
+            self.assertTrue((Path(tmp) / "workspaces" / ws.id / "personas" / "default" / "persona.json").is_file())
+            data = json.loads(host.agents_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["default_workspace"], ws.id)
 
     def test_single_workspace_used_when_no_id(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -882,14 +886,116 @@ class TestResolveEntryWorkspace(unittest.TestCase):
             host = Host.open(tmp)
             host.create("zzz")
             host.create("default")
+            agents_before = host.agents_json.read_bytes()
             self.assertEqual(host.resolve_entry_workspace({}).id, "default")
+            self.assertEqual(len(host.list_workspaces()), 2)
+            self.assertEqual(host.agents_json.read_bytes(), agents_before)
 
-    def test_empty_host_creates_default(self):
+    def test_empty_host_mints_unique_entry_workspace(self):
         with tempfile.TemporaryDirectory() as tmp:
             host = Host.open(tmp)
             ws = host.resolve_entry_workspace({})
-            self.assertEqual(ws.id, "default")
+            self.assertRegex(ws.id, r"^ws_[0-9a-f]{12}$")
+            self.assertNotEqual(ws.id, "default")
+            self.assertTrue(host.workspace_exists(ws.id))
+            data = json.loads(host.agents_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["default_workspace"], ws.id)
+
+    def test_two_fresh_hosts_mint_distinct_collision_resistant_ids(self):
+        with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
+            host_a = Host.open(tmp_a)
+            host_b = Host.open(tmp_b)
+            ws_a = host_a.resolve_entry_workspace({})
+            ws_b = host_b.resolve_entry_workspace({})
+            self.assertNotEqual(ws_a.id, ws_b.id)
+            for ws in (ws_a, ws_b):
+                self.assertRegex(ws.id, r"^ws_[0-9a-f]{12}$")
+                self.assertNotEqual(ws.id, "default")
+                self.assertEqual(ws.label, "Default")
+            self.assertEqual(len(host_a.list_workspaces()), 1)
+            self.assertEqual(len(host_b.list_workspaces()), 1)
+
+    def test_entry_workspace_resolution_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            first = host.resolve_entry_workspace({})
+            meta_before = first.workspace_file.read_bytes()
+            agents_before = host.agents_json.read_bytes()
+
+            self.assertEqual(host.resolve_entry_workspace({}).id, first.id)
+            self.assertEqual(host.select_workspace().id, first.id)
+            env_ws = Workspace.from_env({"AGENTS_HOST_DIR": tmp})
+            self.assertEqual(env_ws.id, first.id)
+            self.assertEqual(len(host.list_workspaces()), 1)
+            self.assertEqual(first.workspace_file.read_bytes(), meta_before)
+            self.assertEqual(host.agents_json.read_bytes(), agents_before)
+
+            host.create("other")
+            self.assertEqual(host.resolve_entry_workspace({}).id, first.id)
+            self.assertEqual(host.select_workspace().id, first.id)
+            self.assertEqual(
+                Workspace.from_env({"AGENTS_HOST_DIR": tmp}).id,
+                first.id,
+            )
+
+    def test_fresh_entry_workspace_preserves_provenance_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            ws = host.resolve_entry_workspace({})
+            meta = json.loads(ws.workspace_file.read_text(encoding="utf-8"))
+            self.assertEqual(meta["id"], ws.id)
+            self.assertEqual(meta["label"], "Default")
+            self.assertEqual(meta["default_persona"], "default")
+            self.assertEqual(meta["sync_policy"], "local")
+            self.assertEqual(meta["origin_host_id"], host.host_id())
+            self.assertTrue(meta["created_at"])
+            self.assertEqual(ws.origin_host_id, host.host_id())
+
+    def test_default_workspace_record_preserves_existing_host_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.dir.mkdir(parents=True, exist_ok=True)
+            host.agents_json.write_text(
+                json.dumps({"host_label": "test-box", "custom": {"keep": True}}),
+                encoding="utf-8",
+            )
+            ws = host.resolve_entry_workspace({})
+            data = json.loads(host.agents_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["default_workspace"], ws.id)
+            self.assertEqual(data["host_label"], "test-box")
+            self.assertEqual(data["custom"], {"keep": True})
+            self.assertTrue(data["host_id"])
+
+    def test_existing_single_workspace_boots_without_rekey_or_second_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("alpha")
+            agents_before = host.agents_json.read_bytes()
+            ws = host.resolve_entry_workspace({})
+            self.assertEqual(ws.id, "alpha")
+            self.assertEqual(len(host.list_workspaces()), 1)
+            self.assertFalse(host.workspace_exists("default"))
+            self.assertEqual(host.agents_json.read_bytes(), agents_before)
+
+    def test_explicit_default_create_and_env_bootstrap_still_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            direct = host.create("default")
+            self.assertEqual(direct.id, "default")
             self.assertTrue(host.workspace_exists("default"))
+            self.assertEqual(host.resolve_entry_workspace({}).id, "default")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            ws = host.resolve_entry_workspace({"AGENTS_WORKSPACE": "default"})
+            self.assertEqual(ws.id, "default")
+            self.assertEqual(ws.label, "Default")
+            self.assertTrue(host.workspace_exists("default"))
+            again = Workspace.from_env(
+                {"AGENTS_HOST_DIR": tmp, "AGENTS_WORKSPACE": "default"}
+            )
+            self.assertEqual(again.id, "default")
+            self.assertEqual(len(host.list_workspaces()), 1)
 
 
 class TestWorkspaceWorkdirSchema(unittest.TestCase):

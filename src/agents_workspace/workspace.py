@@ -1180,12 +1180,7 @@ class Host:
         """
         ws_id = (ws_id or "").strip()
         if not ws_id:
-            pool = self._workspaces_dir(env)
-            while True:
-                candidate = new_workspace_id()
-                if not (pool / candidate).exists():
-                    ws_id = candidate
-                    break
+            ws_id = self._mint_workspace_id(env=env)
         clean_origin = _validate_origin_host_id(origin_host_id)
         base = self.workspace(ws_id, env=env)
         policy = (
@@ -1246,6 +1241,27 @@ class Host:
             )
         return ws
 
+    def _mint_workspace_id(self, env: Mapping[str, str] | None = None) -> str:
+        """Mint a workspace id unused in this host's workspace pool."""
+        pool = self._workspaces_dir(env)
+        while True:
+            candidate = new_workspace_id()
+            if not (pool / candidate).exists():
+                return candidate
+
+    def _record_default_workspace(self, ws_id: str) -> None:
+        """Persist the host entry workspace without dropping other host config."""
+        clean = _valid_id(ws_id)
+        data = host_config(self)
+        data["default_workspace"] = clean
+        _atomic_json_write(self.agents_json, data)
+
+    def _create_entry_workspace(self, env: Mapping[str, str] | None = None) -> "Workspace":
+        """Bootstrap a fresh host with a collision-resistant entry workspace."""
+        ws = self.create("", label="Default", env=env)
+        self._record_default_workspace(ws.id)
+        return ws
+
     def select_workspace(
         self,
         ws_id: str | None = None,
@@ -1255,8 +1271,11 @@ class Host:
     ) -> "Workspace":
         """explicit id > AGENTS_WORKSPACE > the only existing workspace > default_workspace.
 
-        First start (no workspaces yet) creates ``default``. When several
-        workspaces exist without an id, non-strict callers resolve
+        First start (no workspaces yet) mints a collision-resistant
+        ``ws_<12hex>`` workspace and records it in
+        ``agents.json["default_workspace"]``. An explicit ``default`` id is
+        the legacy exception and still creates/opens ``default``. When
+        several workspaces exist without an id, non-strict callers resolve
         ``agents.json -> default_workspace`` or an existing ``default``
         workspace; ``strict=True`` raises ``ValueError``.
         """
@@ -1265,11 +1284,13 @@ class Host:
             ws_id = _clean(env, ENV_WORKSPACE)
         if ws_id:
             if not self.workspace_exists(ws_id, env=env):
-                raise ValueError(f"unknown workspace id: {ws_id!r}")
+                if ws_id != "default":
+                    raise ValueError(f"unknown workspace id: {ws_id!r}")
+                return self.create("default", label="Default", env=env)
             return self.workspace(ws_id, env=env)
         found = self.list_workspaces(env=env)
         if not found:
-            return self.create("default", env=env)
+            return self._create_entry_workspace(env=env)
         if len(found) == 1:
             return found[0]
         if not strict:
@@ -1293,10 +1314,11 @@ class Host:
         """Deterministic entry workspace for serve/CLI boot.
 
         Precedence: explicit ``AGENTS_WORKSPACE`` (strict; unknown id
-        raises) > ``agents.json["default_workspace"]`` when it exists on
-        disk > an existing ``default`` workspace > lexicographically
-        first existing workspace > lazily created ``default``. Never
-        crashes on multi-workspace hosts without a configured default.
+        raises, except an explicit legacy ``default`` bootstraps cleanly) >
+        ``agents.json["default_workspace"]`` when it exists on disk > an
+        existing ``default`` workspace > lexicographically first existing
+        workspace > a freshly minted collision-resistant entry workspace.
+        Never crashes on multi-workspace hosts without a configured default.
         """
         env = os.environ if env is None else env
         if _clean(env, ENV_WORKSPACE):
@@ -1309,7 +1331,7 @@ class Host:
         found = self.list_workspaces(env=env)
         if found:
             return sorted(found, key=lambda ws: ws.dir.name)[0]
-        return self.create("default", label="Default", env=env)
+        return self._create_entry_workspace(env=env)
 
     def update_workspace(
         self,

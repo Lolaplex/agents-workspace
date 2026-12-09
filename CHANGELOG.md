@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Collision-resistant fresh workspaces**: fresh hosts now bootstrap a unique `ws_<12hex>` entry workspace labeled `Default` and persist it as `agents.json["default_workspace"]`, so independently initialized devices no longer collide on a literal `default` workspace when paired. Existing workspaces — including legacy `default` workspaces — resolve unchanged, and explicit `Host.create("default")` / `AGENTS_WORKSPACE=default` requests still create or open `default`.
 - **Fail-closed sync policy (#44)**: `sync_policy` defaults to `"local"` on `Host.create`/`Workspace.init`/missing meta (invalid values warn and fail closed to `"local"`). `sync_hosts == ()` is now CLOSED — the open-herd wildcard is gone; only explicit hub device ids pass `ws.allows_device(device_id)` (`ws.is_syncable()` for the policy check). Malformed `sync_hosts`/`sync_policy`/`default_host`/`repos`/`execution` in `workspace.json` never crash `host.workspace()` — they fail closed and set `ws.policy_error`. Writes enforce the invariant `local` + non-empty `sync_hosts` -> `ValueError` (`Host.create`, `update_workspace`, `init`). `Host.create()` now accepts `sync_policy`/`sync_hosts`/`default_host`/`repos`/`execution`; `Workspace.init()`, `_ad_hoc_open()` and `to_dict()` preserve all five fields.
 - **Strict ownership validation**: `execution` accepts only `owner`/`failover`/`lease_sec` (secret-looking keys rejected, `lease_sec` a real int in [15,3600]); `default_host` is a strict host-id regex with no coercion; `repos[]` requires a strict slug (`org/app`, no `..`, no duplicates) and refuses host-local `path` keys — checkout paths live in the new `<host>/host_paths.json` API (`read_host_paths()`/`set_host_repo_path()`/`resolve_repo_path()`), and `host.host_paths` joins `denied_paths()`.
 - **Host identity isolation**: `_agents_keys_did` now pins `AGENTS_HOST_DIR`/`AGENTS_KEYS_DIR` to the owning host so isolated `Host(tmp)` instances can never leak the real `~/.agents` DID; new `Host.sync_node_id()` returns an HLC-safe node id (`k_<sha256[:16]>` for `:`-carrying DIDs).
@@ -95,7 +96,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `agents.json`, `mcp.json`, `users.json`, `browser/`, `host_paths.json`).
 - `Host.workspace(id)`, `Host.list_workspaces()`, `Host.create(id, label,
   persona)`, `Host.select_workspace()` — workspaces live at
-  `<host>/workspaces/<id>`; first start creates `default`.
+  `<host>/workspaces/<id>`; first start mints a collision-resistant entry
+  workspace.
 - `host_dir()`, `default_host_dir()` helpers.
 - New workspace paths: `members.json`, `sync_config.json`, `mcp.json`,
   `calendar.json`, `content/`, `work/`, `browser/` (artifacts).

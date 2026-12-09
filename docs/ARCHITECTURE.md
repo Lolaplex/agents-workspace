@@ -32,7 +32,9 @@ store workspace members sync_config mcp calendar`). No secrets live inside `<ws>
 ### 1.2 Selection semantics
 
 - `Host.select_workspace(strict=False)`: `AGENTS_WORKSPACE` set → must exist
-  (else error); unset → 0 ws = create `default`, 1 ws = use it, >1 ws =
+  (else error; explicit legacy `default` still bootstraps); unset → 0 ws =
+  mint `ws_<12hex>` labeled `Default` and record it as
+  `agents.json["default_workspace"]`, 1 ws = use it, >1 ws =
   `agents.json -> default_workspace` or existing `default` (with
   `strict=True` raising `ValueError`).
 - `Host.workspace(id)` never reads env; `Host.from_env()` only `AGENTS_HOST_DIR`.
@@ -116,7 +118,8 @@ CLI `create|list|show|env|info|path|migrate|delete|secrets|doctor|gc`.
 Every consumer repo already declares `agents-workspace>=0.1.0` as a hard
 dependency — so "no workspace installed" is not reachable via pip; installing
 e.g. `agents-memory` alone still pulls the path contract in and auto-creates
-`~/.agents/workspaces/default` on first use. That is the intended answer:
+a collision-resistant `~/.agents/workspaces/ws_<hex>` entry workspace on
+first use. That is the intended answer:
 **the contract lib is the always-present floor**, not an optional layer.
 Duplicating flat-path fallbacks per repo is how the host root got dirty;
 do not reintroduce them.
@@ -129,7 +132,7 @@ do not reintroduce them.
 | agents-voice | hard | n/a | host-level anyway → works |
 | agents-docs | hard | n/a | ws `docs/` or env override |
 | agents-keys | hard | n/a | host-level → works |
-| agents-relay | hard | n/a | serve creates default ws |
+| agents-relay | hard | n/a | serve resolves/creates the entry ws |
 | agents-harness | hard | n/a | via klanker/entry |
 | agents-browser | hard | n/a | host profile + ws artifacts |
 | agents-sync | hard | n/a | ws `sync_config.json` |
