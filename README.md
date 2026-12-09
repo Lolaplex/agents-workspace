@@ -54,8 +54,11 @@ and `list_workspaces()` never read them.
 
 Selection without an id: the only existing workspace is used; if several
 exist, `Workspace.from_env()` errors (pass `AGENTS_WORKSPACE=<id>` or
-`--workspace`). First start creates a normal workspace `default` with persona
-`default` — both renamable, no special role.
+`--workspace`). First start mints a normal collision-resistant workspace
+`ws_<12hex>` labeled `Default`, records it in
+`agents.json["default_workspace"]`, and creates persona `default` — all
+renamable, no special role. Explicit `default` workspace requests remain
+supported for legacy hosts.
 
 ## Migration notes (one release)
 

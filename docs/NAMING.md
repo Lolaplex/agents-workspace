@@ -46,7 +46,7 @@ Status: agreed with Felix on 10 Nov 2026 unless marked *(proposal, awaiting Feli
 8. Host is infra only (keys, secrets, run, cache, logs). No host-wide memory/skills (decided Felix 10.11. 19:31, D-host-layer). Later: read-only cross-workspace search with explicit grant, not a storage level. Workspace memory is shared by all its personas; a persona may have optional private notes.
 9. API: `/v1/workspaces/{ws}/personas/{p}/sessions/{s}`; `/v1/turn` takes `{workspace, persona, session, workdir}` (ids only for workspace/persona).
 10. agents-docs is archived and out of the plan (remove leftovers).
-11. First start creates a normal workspace `default` (renamable/deletable, no special role). `Host.select_workspace(..., strict=False)` uses `agents.json -> default_workspace` or existing `default` when several exist; `strict=True` raises when ambiguous.
+11. First start mints a normal collision-resistant workspace `ws_<12hex>` labeled `Default` (renamable/deletable, no special role) and records it in `agents.json["default_workspace"]`. Legacy `default` remains an ordinary explicit workspace id: `Host.create("default")` and `AGENTS_WORKSPACE=default` create/open it when requested. `Host.select_workspace(..., strict=False)` uses `agents.json -> default_workspace` or existing `default` when several exist; `strict=True` raises when ambiguous.
 12. If no workdir is given: CLI = cwd, API = `<ws>/work` (D-workdir-default, decided Felix 10.11. 19:31).
 13. Personas are equal (no hierarchy). A role (e.g. CoS) is a persona with a role description. First persona `default` is created with the workspace. Explicit handoffs: inbox per persona + clear task ownership (D-persona-default, P2, decided Felix 10.11. 19:31).
 
