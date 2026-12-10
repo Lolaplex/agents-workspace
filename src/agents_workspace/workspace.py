@@ -4,7 +4,8 @@ The Host (``AGENTS_HOST_DIR``, default ``~/.agents``) holds infra only:
 keys, secrets, run, cache, logs, clients, agents.json, users.json.
 Every Workspace lives at ``<host>/workspaces/<id>`` and holds the domains
 (memory, skills, modules, schedules, traces, routine-runs, relay, personas,
-rules, content, work). A workspace is selected per call by id
+rules, content, work, browser, ui, plugins, blobs). A workspace is selected
+per call by id
 (``AGENTS_WORKSPACE=<id>``), never by a process-global root.
 
 Deprecated aliases (one release, then removed): ``AGENTS_WORKSPACE_DIR`` -> ``AGENTS_WORKDIR``,
@@ -121,6 +122,9 @@ DIR_DOMAINS = (
     "content",
     "work",
     "browser",
+    "ui",
+    "plugins",
+    "blobs",
 )
 
 FILE_DOMAINS = (
@@ -148,12 +152,37 @@ DOMAIN_ENV = {
     "relay": "AGENTS_RELAY_DIR",
     "personas": "AGENTS_PERSONAS_DIR",
     "rules": "AGENTS_RULES_DIR",
+    "ui": "AGENTS_UI_DIR",
+    "plugins": "AGENTS_PLUGINS_DIR",
+    "blobs": "AGENTS_BLOBS_DIR",
 }
 
 # Deprecated aliases for DOMAIN_ENV names (one release, then removed).
 DOMAIN_ENV_ALIASES = {
     "memory": "AGENTS_MEMORY_PATH",
     "relay": "AGENTS_RELAY_STATE",
+}
+
+# abi/v1 storage classes: the persistence lane a domain/state namespace
+# belongs to. ``local-ui`` is host-local JSON state that never syncs;
+# ``synced-store`` is datoms in ``<ws>/store.db`` subject to the
+# workspace ``sync_policy``; ``host-only`` never leaves the host (vault,
+# keys, users.json). This wave is path/class plumbing only — the table
+# emits no sync ops; ``sync_policy`` stays the fail-closed gate.
+STORAGE_CLASSES = ("local-ui", "synced-store", "host-only")
+
+# Explicit domain -> storage-class seam for klanker's A2 wave (ask here
+# instead of duplicating the table). ``plugins``/``ui`` artifacts are
+# agent- and workspace-generated and travel with the workspace, so they
+# are ``synced-store``-eligible; ``blobs`` is content-addressed and
+# re-derivable, so it stays ``local-ui`` (not on the datom log in this
+# wave). Host vault/keys need no entry: they are already ``host-only``
+# by the secrets boundary, which is also the fail-closed answer for
+# anything unlisted.
+DOMAIN_STORAGE_CLASS = {
+    "ui": "synced-store",
+    "plugins": "synced-store",
+    "blobs": "local-ui",
 }
 
 # Every env var the resolver owns: ``Workspace.env()`` pops all of them from
@@ -813,6 +842,17 @@ def effective_workdir_lock(ws: "Workspace") -> bool:
         return _read_meta(ws.dir).get("workdir_lock") is True
     except Exception:  # noqa: BLE001 - unreadable meta means unlocked
         return False
+
+
+def domain_storage_class(name: str) -> str:
+    """abi/v1 storage class for a workspace domain or state namespace.
+
+    Answers from ``DOMAIN_STORAGE_CLASS`` so callers (klanker A2) never
+    duplicate the table. Anything unlisted fails closed to
+    ``"host-only"`` — never synced, never off the host — so an unknown
+    namespace can never widen distribution.
+    """
+    return DOMAIN_STORAGE_CLASS.get((name or "").strip().lower(), "host-only")
 
 
 def _ownership_from_meta(meta: Mapping) -> dict:
@@ -1884,6 +1924,21 @@ class Workspace:
         return self.dir / "browser"
 
     @property
+    def ui(self) -> Path:
+        """Agent/workspace-generated UI artifacts (compiled-ir, shell fragments)."""
+        return self._domain("ui")
+
+    @property
+    def plugins(self) -> Path:
+        """Installed plugin trees (``<ws>/plugins/<id>/plugin.json`` + ``dist/``)."""
+        return self._domain("plugins")
+
+    @property
+    def blobs(self) -> Path:
+        """Content-addressed blob objects (re-derivable, ``local-ui`` class)."""
+        return self._domain("blobs")
+
+    @property
     def browser_profile(self) -> str:
         """Host browser session profile name for this workspace."""
         val = str(_read_meta(self.dir).get("browser_profile") or "").strip()
@@ -2224,6 +2279,9 @@ class Workspace:
             ("AGENTS_TRACES_DIR", None, self.traces),
             ("AGENTS_ROUTINE_RUNS_DIR", None, self.routine_runs),
             ("AGENTS_PERSONAS_DIR", None, self.personas),
+            ("AGENTS_UI_DIR", None, self.ui),
+            ("AGENTS_PLUGINS_DIR", None, self.plugins),
+            ("AGENTS_BLOBS_DIR", None, self.blobs),
             ("AGENTS_CONTENT_DIR", None, self.content),
             ("AGENTS_BROWSER_HOME", None, host.browser),
             ("AGENTS_BROWSER_PROFILE_NAME", None, self.browser_profile),

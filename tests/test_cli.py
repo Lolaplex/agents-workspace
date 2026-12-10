@@ -37,6 +37,22 @@ class TestCli(unittest.TestCase):
         self.assertEqual(data["root"], str(Path("/tmp/ws").resolve()))
         self.assertIn("memory", data["domains"])
         self.assertIn("personas", data["domains"])
+        for name in ("ui", "plugins", "blobs"):
+            self.assertEqual(
+                data["domains"][name],
+                str(Path(f"/tmp/ws/{name}").resolve()),
+                name,
+            )
+
+    def test_path_prints_plugin_ui_blob_domains(self):
+        for name in ("ui", "plugins", "blobs"):
+            code, out = _run(
+                ["path", name], {"AGENTS_WORKSPACE_ROOT": "/tmp/ws"}
+            )
+            self.assertEqual(code, 0, name)
+            self.assertEqual(
+                out.strip(), str(Path(f"/tmp/ws/{name}").resolve()), name
+            )
 
     def test_create_and_list(self):
         with tempfile.TemporaryDirectory() as tmp:

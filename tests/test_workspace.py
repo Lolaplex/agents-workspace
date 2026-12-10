@@ -9,7 +9,7 @@ import unittest
 import warnings
 from pathlib import Path
 
-from agents_workspace import Host, Workspace, host_dir
+from agents_workspace import Host, Workspace, domain_storage_class, host_dir
 
 
 def _p(raw: str) -> Path:
@@ -126,6 +126,39 @@ class TestDomains(unittest.TestCase):
             for name in ("memory", "traces", "skills", "modules", "schedules",
                          "routine-runs", "relay", "personas", "rules"):
                 self.assertEqual(ws.domain(name), Path(tmp) / "workspaces" / "a" / name, name)
+
+    def test_plugin_ui_blob_domains(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = self._ws(tmp)
+            base = Path(tmp) / "workspaces" / "a"
+            for name in ("ui", "plugins", "blobs"):
+                self.assertEqual(ws.domain(name), base / name, name)
+            self.assertEqual(ws.ui, base / "ui")
+            self.assertEqual(ws.plugins, base / "plugins")
+            self.assertEqual(ws.blobs, base / "blobs")
+
+    def test_plugin_ui_blob_env_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a")
+            ext = Path(tmp) / "ext"
+            env = _host_dir(tmp) | {
+                "AGENTS_WORKSPACE": "a",
+                "AGENTS_UI_DIR": str(ext / "ui"),
+                "AGENTS_PLUGINS_DIR": str(ext / "plugins"),
+                "AGENTS_BLOBS_DIR": str(ext / "blobs"),
+            }
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                ws = Workspace.from_env(env)
+            self.assertEqual(ws.ui, _p(str(ext / "ui")))
+            self.assertEqual(ws.plugins, _p(str(ext / "plugins")))
+            self.assertEqual(ws.blobs, _p(str(ext / "blobs")))
+            # The same workspace via Host never sees the process overrides.
+            plain = host.workspace("a")
+            self.assertEqual(plain.ui, ws.dir / "ui")
+            self.assertEqual(plain.plugins, ws.dir / "plugins")
+            self.assertEqual(plain.blobs, ws.dir / "blobs")
 
     def test_file_domains(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -292,6 +325,19 @@ class TestDomains(unittest.TestCase):
             self.assertEqual(host.users_file(env), _p("/tmp/u.json"))
 
 
+class TestStorageClasses(unittest.TestCase):
+    def test_domain_storage_class_table(self):
+        self.assertEqual(domain_storage_class("ui"), "synced-store")
+        self.assertEqual(domain_storage_class("plugins"), "synced-store")
+        self.assertEqual(domain_storage_class("blobs"), "local-ui")
+
+    def test_domain_storage_class_fails_closed_host_only(self):
+        # Unlisted domains/namespaces can never widen distribution.
+        for name in ("", "unknown-ns", "memory", "secrets", "identity",
+                     "store", "workspace"):
+            self.assertEqual(domain_storage_class(name), "host-only", name)
+
+
 class TestEnv(unittest.TestCase):
     def test_env_sets_level_keys(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -333,6 +379,13 @@ class TestEnv(unittest.TestCase):
         env = ws.env({"AGENTS_DIR": "/tmp/x"})
         self.assertNotIn("AGENTS_DIR", env)
 
+    def test_env_exports_plugin_ui_blob_dirs(self):
+        ws = Host.open("/tmp/h").workspace("a")
+        env = ws.env({})
+        self.assertEqual(env["AGENTS_UI_DIR"], str(ws.ui))
+        self.assertEqual(env["AGENTS_PLUGINS_DIR"], str(ws.plugins))
+        self.assertEqual(env["AGENTS_BLOBS_DIR"], str(ws.blobs))
+
 
 class TestLifecycle(unittest.TestCase):
     def test_ensure_creates_domains(self):
@@ -341,10 +394,12 @@ class TestLifecycle(unittest.TestCase):
             self.assertTrue(ws.workspace_file.is_file())
             self.assertTrue((ws.personas / "default" / "persona.json").is_file())
             # Strict lazy: domain dirs are not materialized until written or ensured.
-            for lazy_dir in (ws.memory, ws.traces, ws.work, ws.skills):
+            for lazy_dir in (ws.memory, ws.traces, ws.work, ws.skills,
+                             ws.ui, ws.plugins, ws.blobs):
                 self.assertFalse(lazy_dir.exists(), lazy_dir.name)
             ws.ensure()
-            for name in ("memory", "traces", "personas", "work"):
+            for name in ("memory", "traces", "personas", "work",
+                         "ui", "plugins", "blobs"):
                 self.assertTrue(ws.domain(name).is_dir(), name)
 
     def test_canonical_host_and_ws_paths(self):

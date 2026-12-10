@@ -25,6 +25,12 @@
   - `content`: `<ws>/content` (paged tool bodies)
   - `work`: `<ws>/work` (session working dirs)
   - `browser`: `<ws>/browser`
+  - `ui`: `AGENTS_UI_DIR` -> `<ws>/ui` (generated UI artifacts)
+  - `plugins`: `AGENTS_PLUGINS_DIR` -> `<ws>/plugins`
+    (`<id>/plugin.json` + `dist/`)
+  - `blobs`: `AGENTS_BLOBS_DIR` -> `<ws>/blobs` (content-addressed,
+    `local-ui` storage class — re-derivable, not synced via the datom
+    log)
   - `claude`: `~/.claude` (home dir, not inside `<ws>`)
 - **File domains**: `config` -> `<ws>/config.json`, `members` ->
   `<ws>/members.json` (member rows may carry active/revoked
@@ -36,6 +42,11 @@
   (path contract only — raw `.db` files never sync), `secrets` ->
   host vault `<host>/secrets/{host,ws-<id>}.json` (0700/0600),
   `identity` -> `<host>/users.json` (`AGENTS_USERS_FILE`).
+- **Storage classes** (abi/v1): `domain_storage_class(name)` in
+  `workspace.py` maps a domain/state namespace to `local-ui`
+  (host-local JSON, never synced), `synced-store` (datoms in
+  `<ws>/store.db`, gated by `sync_policy`), or `host-only` (never
+  leaves the host — the fail-closed default for unlisted names).
 
 ## `workspace.json` ownership fields
 
