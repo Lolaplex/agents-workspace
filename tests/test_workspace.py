@@ -1275,6 +1275,18 @@ class TestWorkspaceSyncPolicy(unittest.TestCase):
             self.assertEqual(ws2.sync_hosts, ("dev-1", "dev-2"))
             self.assertTrue(ws2.allows_device("dev-2"))
 
+    def test_default_host_accepts_did_key(self):
+        """host_id() can return a did:key:… — default_host must accept it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a")
+            did = "did:key:z6Mkj2oSVoCnBKYk2hbB2HC5WxGxANjx7cSCbeqeYFspo9tv"
+            ws = host.update_workspace("a", default_host=did)
+            self.assertEqual(ws.default_host, did)
+            self.assertEqual(host.workspace("a").default_host, did)
+            with self.assertRaises(ValueError):
+                host.update_workspace("a", default_host="bad id!")
+
     def test_local_plus_sync_hosts_raises(self):
         """Invariant: policy 'local' can never carry an allowlist."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -1502,7 +1514,7 @@ class TestFailClosedPolicyModel(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             host = Host.open(tmp)
             host.create("a")
-            for bad in (5, {"x": 1}, "has space", "-lead", "x" * 65, "..x"):
+            for bad in (5, {"x": 1}, "has space", "-lead", "x" * 129, "..x"):
                 with self.assertRaises(ValueError, msg=str(bad)):
                     host.update_workspace("a", default_host=bad)
             ws = host.update_workspace("a", default_host="dev_1.X-9")
