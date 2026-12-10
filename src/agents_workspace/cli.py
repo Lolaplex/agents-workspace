@@ -163,12 +163,41 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_migrate(args: argparse.Namespace) -> int:
-    from .migrate import rollback, run_cli
+    from .migrate import execute_user_split, rollback, run_cli
 
     host = Host.from_env()
     if args.rollback:
         restored = rollback(Path(args.rollback))
         print(f"restored {restored} entries")
+        return 0
+    if args.user_split:
+        from .migrate import plan_user_split
+
+        user_id = getattr(args, "user", "") or ""
+        ws_id = args.workspace or ""
+        moves = plan_user_split(host, ws_id=ws_id, user_id=user_id)
+        if not moves:
+            print("nothing to split")
+            return 0
+        verb = "would move" if args.dry_run else "move"
+        for m in moves:
+            print(f"{verb} (user) {m.src} -> {m.dst}")
+        if args.dry_run:
+            return 0
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print("refusing without --yes in non-interactive mode",
+                      file=sys.stderr)
+                return 2
+            answer = input("apply? [y/N] ").strip().lower()
+            if answer != "y":
+                print("aborted")
+                return 2
+        _, log_path = execute_user_split(
+            host, ws_id=ws_id, user_id=user_id, dry_run=False
+        )
+        if log_path:
+            print(f"log: {log_path}")
         return 0
     return run_cli(
         host,
@@ -176,6 +205,58 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         yes=args.yes,
     )
+
+
+def cmd_user(args: argparse.Namespace) -> int:
+    host = Host.from_env()
+    sub = args.user_cmd
+    if sub == "info":
+        try:
+            user = host.resolve_user(args.id or "", create=False)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if args.json:
+            _print(user.to_dict())
+            return 0
+        print(f"id        {user.id}")
+        print(f"dir       {user.dir}")
+        print(f"did       {user.did or '-'}")
+        print(f"name      {user.display_name or '-'}")
+        print(f"policy    {user.sync_policy}")
+        return 0
+    if sub == "list":
+        rows = [u.to_dict() for u in host.list_users()]
+        if args.json:
+            _print(rows)
+            return 0
+        for row in rows:
+            print(f"{row['id']:<20}{row['display_name'] or '-':<20}{row['dir']}")
+        return 0
+    if sub == "init":
+        if args.id:
+            uid = args.id.strip()
+            if host.user_exists(uid):
+                user = host.user(uid)
+            else:
+                user = host.user(uid).init(
+                    did=args.did or "", display_name=args.name or ""
+                )
+        else:
+            user = host.ensure_owner_user(
+                did=args.did or "", display_name=args.name or ""
+            )
+        _print(user.to_dict() if args.json else {"status": "ok", "id": user.id, "dir": str(user.dir)})
+        return 0
+    if sub == "set-owner":
+        try:
+            uid = host.set_owner_user(args.uid)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        _print({"status": "ok", "owner_user": uid})
+        return 0
+    return 2
 
 
 def _resolve_cli_ws(host: Host, ws_id: str) -> Workspace | None:
@@ -376,11 +457,39 @@ def build_parser() -> argparse.ArgumentParser:
     migrate = sub.add_parser("migrate", help="Migrate a legacy ~/.agents layout to Host/Workspace.")
     migrate.add_argument("--dry-run", action="store_true")
     migrate.add_argument("--yes", action="store_true", help="Apply without asking.")
-    migrate.add_argument("--workspace", default="default",
-                         help="Workspace id receiving legacy data (default: default).")
+    migrate.add_argument("--workspace", default="",
+                         help="Workspace id (default: 'default' for legacy migrate, "
+                              "entry workspace for --user-split).")
     migrate.add_argument("--rollback", default="", metavar="LOG",
                          help="Reverse a previous run using its JSON log.")
+    migrate.add_argument("--user-split", action="store_true",
+                         help="Move user-plane artifacts from a workspace to <host>/users/<uid>/.")
+    migrate.add_argument("--user", default="",
+                         help="Target user id for --user-split (default: host owner).")
     migrate.set_defaults(func=cmd_migrate)
+
+    user = sub.add_parser("user", help="Manage the user plane (<host>/users/<uid>/).")
+    user_sub = user.add_subparsers(dest="user_cmd", required=True)
+
+    user_info = user_sub.add_parser("info", help="Show the resolved user and domain paths.")
+    user_info.add_argument("id", nargs="?", default="")
+    user_info.add_argument("--json", action="store_true")
+    user_info.set_defaults(func=cmd_user)
+
+    user_list = user_sub.add_parser("list", help="List every initialized user on the host.")
+    user_list.add_argument("--json", action="store_true")
+    user_list.set_defaults(func=cmd_user)
+
+    user_init = user_sub.add_parser("init", help="Initialize the owner (or given) user lazily.")
+    user_init.add_argument("--id", default="")
+    user_init.add_argument("--name", default="")
+    user_init.add_argument("--did", default="")
+    user_init.add_argument("--json", action="store_true")
+    user_init.set_defaults(func=cmd_user)
+
+    user_owner = user_sub.add_parser("set-owner", help="Persist agents.json owner_user.")
+    user_owner.add_argument("uid")
+    user_owner.set_defaults(func=cmd_user)
 
     sec = sub.add_parser("secrets", help="Manage host-only secrets vault.")
     sec_sub = sec.add_subparsers(dest="secrets_cmd", required=True)

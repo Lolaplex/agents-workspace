@@ -8,6 +8,14 @@
   `providers/`, `mcp/`, `agents.json`, `users.json`, `host_paths.json`.
   Every data workspace lives at `<host>/workspaces/<id>` and is
   selected by id (`AGENTS_WORKSPACE`), never by a process-global root.
+- **User plane**: `<host>/users/<uid>/` is the orthogonal per-human layer
+  (memory, rules, skills, persona-templates, calendar, `user.json`) —
+  see `docs/USER_LAYER.md`. `AGENTS_USER`/`AGENTS_USER_DIR` are exported
+  by `Workspace.env()` only for solo, non-container roles; shared or
+  multi-member workspaces and containers never receive them (zero
+  exceptions), and `denied_paths` blocks user stores accordingly.
+  `sync_policy` is `local`/`synced` only — a user store can never be
+  `shared`.
 - **Pure Python standard library.** Stdlib first, zero heavy
   dependencies. No daemons, no network, optional lazy keyring.
 - **Precedence**: explicit env, then workspace default, then global
@@ -100,5 +108,7 @@ provider manifests and pairing secrets are host-only and never sync.
 - Resolved workspace + domain paths: `agents-workspace info`
 - `agents-workspace create|list|show|delete|path|env|init`
 - Legacy `~/.agents` -> Host/Workspace: `agents-workspace migrate [--dry-run|--yes|--rollback LOG]`
+- User-plane split: `agents-workspace migrate --user-split [--workspace <id>] [--dry-run]`
+- User plane: `agents-workspace user info|list|init|set-owner`
 - Secret vault: `agents-workspace secrets set|unset|list`
 - Hygiene audit: `agents-workspace doctor`; aged-entry prune: `agents-workspace gc`
