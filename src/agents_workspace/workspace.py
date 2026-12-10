@@ -428,7 +428,10 @@ _PEER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 
 _SYNC_POLICIES = ("local", "synced", "shared")
 # default_host: host-picker id (klanker#133); strict, never coerced.
-_HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# Grammar must accept every id ``Host.host_id()`` can return —
+# ``host_<uuid4hex>``, a ``did:key:...`` (the agents-keys fallback), or a
+# plain hostname — so it mirrors ``_ORIGIN_HOST_ID_RE`` (":" included).
+_HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 # repos[] slugs look like "org/app"; ".." is forbidden (no path escapes).
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _EXEC_KEYS = frozenset({
