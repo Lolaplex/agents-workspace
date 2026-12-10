@@ -32,7 +32,7 @@ _WS_FILES = (
 # "archive"/"conflicts" are produced by migration runs themselves; listing
 # them here keeps later runs from sweeping them into a workspace.
 _HOST_DIRS = ("keys", "secrets", "run", "cache", "logs", "clients", "browser",
-              "providers", "mcp", "archive", "conflicts")
+              "providers", "mcp", "archive", "conflicts", "users")
 _HOST_FILES = (
     "agents.json",
     "host_paths.json",
@@ -66,6 +66,18 @@ _EXT_WS_GLOBS = (".agents-workspaces", ".agents-relay", ".client", ".klanker")
 # Names that mark disposable or archivable leftovers at the host root.
 _ARCHIVE_MARK = ".bak-"        # memory.bak-<ts>, rules.bak-<tag>, ...
 _STALE_EMPTY_DIRS = ("workspace",)  # pre-workspaces/ singular leftover
+
+# User-split migration (migrate --user-split): user-plane artifacts move
+# from a workspace into <host>/users/<uid>/. Everything NOT listed here —
+# traces/, personas/, store.db, memory/projection/, .index/, sync state —
+# is workspace-scoped and stays put.
+_USER_SPLIT_MEMORY_ENTRIES = (
+    "USER.md", "PROJECTS.md", "scan.json", "chats-index.md", "ingest.json",
+    "active_skills.json", "LAYOUT.md", "concepts", "entities", "workflows",
+    "notes", "projects", "staging", "orphans", "rituals", "ingest",
+)
+_USER_SPLIT_WS_DIRS = ("rules", "skills")
+_USER_SPLIT_WS_FILES = ("calendar.json",)
 
 
 @dataclass
@@ -595,6 +607,73 @@ def _resolve_collision(m: Move, conflicts_root: Path, host_dir: Path,
     cpath.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(m.src), str(cpath))
     done.append(Move(m.src, cpath, "conflict"))
+
+
+def _user_split_target_dir(host: Host, user_id: str) -> Path:
+    uid = (user_id or "").strip()
+    if not uid:
+        uid = host.owner_user_id(create=False) or "<owner>"
+    return host.users_dir / uid
+
+
+def plan_user_split(
+    host: Host, *, ws_id: str = "", user_id: str = ""
+) -> list[Move]:
+    """Pure planner: user-plane artifacts <ws> -> <host>/users/<uid>/.
+
+    Never mutates disk (safe under ``--dry-run``): when no user id is
+    configured yet the target renders as ``users/<owner>`` and the real
+    owner id is materialized by :func:`execute_user_split`.
+    """
+    ws_id = (ws_id or "").strip()
+    if ws_id:
+        if not host.workspace_exists(ws_id):
+            raise ValueError(f"unknown workspace id: {ws_id!r}")
+        ws = host.workspace(ws_id)
+    else:
+        ws = host.resolve_entry_workspace()
+    target = _user_split_target_dir(host, user_id)
+    moves: list[Move] = []
+    for name in _USER_SPLIT_MEMORY_ENTRIES:
+        src = ws.memory / name
+        if src.exists():
+            moves.append(Move(src, target / "memory" / name, "user"))
+    for name in _USER_SPLIT_WS_DIRS:
+        src = ws.dir / name
+        if src.is_dir():
+            moves.append(Move(src, target / name, "user"))
+    for name in _USER_SPLIT_WS_FILES:
+        src = ws.dir / name
+        if src.is_file():
+            moves.append(Move(src, target / name, "user"))
+    return moves
+
+
+def execute_user_split(
+    host: Host,
+    *,
+    ws_id: str = "",
+    user_id: str = "",
+    dry_run: bool = False,
+) -> tuple[list[Move], "Optional[Path]"]:
+    """Run the user-split plan. Returns ``(moves, log_path)`` — the log feeds
+    ``--rollback`` exactly like the legacy host migration."""
+    if dry_run:
+        return plan_user_split(host, ws_id=ws_id, user_id=user_id), None
+    # Resolve (and lazily initialize) the target user FIRST so the plan is
+    # built against the real <uid> dir, never the dry-run <owner> placeholder.
+    uid = (user_id or "").strip()
+    if uid:
+        if not host.user_exists(uid):
+            host.user(uid).init()
+        real_uid = uid
+    else:
+        real_uid = host.ensure_owner_user().id
+    moves = plan_user_split(host, ws_id=ws_id, user_id=real_uid)
+    if not moves:
+        return moves, None
+    log_path = execute_migration(moves, host, dry_run=dry_run)
+    return moves, log_path
 
 
 def already_migrated(host: Host) -> bool:

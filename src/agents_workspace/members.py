@@ -29,11 +29,57 @@ __all__ = [
     "revoke_known_as",
     "can_approve",
     "can_manage_room",
+    "ALLOWED_PROFILE_TONES",
+    "validate_member_profile",
+    "set_member_profile",
 ]
 
 _PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _TEXT_CLAIM_KEYS = ("username", "display_name", "server_nick")
 _ADMIN_ROLES = frozenset({"owner", "admin"})
+
+ALLOWED_PROFILE_TONES = frozenset({"normal", "concise", "terse"})
+_LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{2,8})*$")
+_PROFILE_KEYS = ("display_name", "language", "tone", "style_note")
+
+
+def validate_member_profile(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate a bounded typed speaker-profile card.
+
+    Only ``display_name``, ``language``, ``tone`` and ``style_note`` are
+    lawful — unknown keys (``system_prompt`` et al.) raise so guests can
+    never smuggle free-form prompt text through a member row. Empty values
+    are dropped.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("member profile must be an object")
+    unknown = sorted(set(raw) - set(_PROFILE_KEYS))
+    if unknown:
+        raise ValueError(f"unknown member profile keys: {unknown!r}")
+    out: dict[str, Any] = {}
+    for key in ("display_name", "style_note"):
+        text = str(raw.get(key) or "").strip()
+        if any(ch in text for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"member profile {key} must be one line")
+        limit = 80 if key == "display_name" else 120
+        if len(text) > limit:
+            raise ValueError(f"member profile {key} exceeds {limit} chars")
+        if text:
+            out[key] = text
+    language = str(raw.get("language") or "").strip()
+    if language:
+        if len(language) > 16 or not _LANGUAGE_RE.fullmatch(language):
+            raise ValueError(f"invalid member profile language: {language!r}")
+        out["language"] = language
+    tone = str(raw.get("tone") or "").strip().lower()
+    if tone:
+        if tone not in ALLOWED_PROFILE_TONES:
+            raise ValueError(
+                f"invalid member profile tone: {tone!r} "
+                f"(must be one of {sorted(ALLOWED_PROFILE_TONES)!r})"
+            )
+        out["tone"] = tone
+    return out
 
 
 def _member_id(raw: str) -> str:
@@ -152,6 +198,9 @@ def _check(row: dict[str, Any]) -> dict[str, Any]:
     known_as = _check_known_as(row.get("known_as"))
     if known_as:
         out["known_as"] = known_as
+    profile = row.get("profile")
+    if isinstance(profile, dict) and profile:
+        out["profile"] = validate_member_profile(profile)
     return out
 
 
@@ -339,6 +388,28 @@ def revoke_known_as(
     return False
 
 
+def set_member_profile(
+    ws: Workspace, user_id: str, profile: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Update or clear (``None``/``{}``) the bounded speaker-profile card of
+    an existing member. Raises ``KeyError`` for unknown members."""
+    uid = _member_id(user_id)
+    checked = validate_member_profile(profile or {})
+    rows = read_members(ws)
+    for idx, member in enumerate(rows):
+        if str(member.get("id") or "") != uid:
+            continue
+        updated = dict(member)
+        if checked:
+            updated["profile"] = checked
+        else:
+            updated.pop("profile", None)
+        rows[idx] = updated
+        write_members(ws, rows)
+        return dict(rows[idx])
+    raise KeyError(f"unknown workspace member: {uid}")
+
+
 def add_member(
     ws: Workspace, user_id: str, *, role: str = "member", did: str = ""
 ) -> dict[str, Any]:
@@ -356,6 +427,7 @@ def add_member(
             "role": role,
             "did": did or str(existing.get("did") or ""),
             "known_as": existing.get("known_as") or [],
+            "profile": existing.get("profile") or {},
         }
     )
     rows.append(row)

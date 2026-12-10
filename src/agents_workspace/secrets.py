@@ -821,6 +821,20 @@ def doctor(
             "legacy host secrets.json present; migrate to secrets/host.json",
         )
 
+    configured_default = str(
+        host_config(target).get("default_workspace") or ""
+    ).strip()
+    if configured_default and not target.workspace_exists(
+        configured_default, env=env_map
+    ):
+        _add_issue(
+            issues,
+            "medium",
+            target.agents_json,
+            f"stale default_workspace {configured_default!r}: workspace "
+            "does not exist; delete/re-create it or re-point agents.json",
+        )
+
     workspaces = target.list_workspaces(env=env_map)
     if len(workspaces) > 1:
         configured = str(host_config(target).get("default_workspace") or "").strip()

@@ -47,6 +47,8 @@ ENV_ROOT = "AGENTS_WORKSPACE_ROOT"  # deprecated: ad-hoc workspace dir
 ENV_WORKSPACE_ID_LEGACY = "AGENTS_WORKSPACE_ID"
 ENV_DELEGATE_DEPTH = "AGENTS_DELEGATE_DEPTH"
 ENV_DELEGATE_MAX_DEPTH = "AGENTS_DELEGATE_MAX_DEPTH"
+ENV_USER = "AGENTS_USER"  # user id, never a path
+ENV_USER_DIR = "AGENTS_USER_DIR"  # resolved <host>/users/<uid>
 
 # Env vars removed by the Host/Workspace split. Workspace.env() strips them
 # from child envs so a parent can never leak them into a turn.
@@ -138,6 +140,15 @@ FILE_DOMAINS = (
     "calendar",
 )
 
+# User plane (<host>/users/<uid>/): the orthogonal identity/memory layer a
+# human carries across workspaces and devices. Memory/rules/skills stay
+# lazy — init writes user.json only, never empty domain dirs.
+USER_DIR_DOMAINS = ("memory", "rules", "skills", "persona-templates")
+USER_FILE_DOMAINS = ("config", "store", "calendar", "profile", "user")
+# A user store can NEVER be "shared": multi-member workspaces are exactly
+# what the privacy gate isolates users from.
+_USER_SYNC_POLICIES = frozenset({"local", "synced"})
+
 ALL_DOMAINS = DIR_DOMAINS + ("claude",) + FILE_DOMAINS + ("identity",)
 
 # Domain overrides are test/debug only: they apply to the workspace chosen at
@@ -198,6 +209,8 @@ _ENV_KEYS = frozenset(
         ENV_WORKSPACES_DIR,
         ENV_ROOT,
         ENV_WORKSPACE_ID_LEGACY,
+        ENV_USER,
+        ENV_USER_DIR,
         "AGENTS_HOME",  # dead alias: strip so children never inherit it
         "AGENTS_PERSONA",
         "AGENTS_KEYS_DIR",
@@ -283,6 +296,17 @@ def _valid_id(ws_id: str) -> str:
     if not ws_id or not _ID_OK.match(ws_id) or ".." in ws_id:
         raise ValueError(f"invalid workspace id: {ws_id!r}")
     return ws_id
+
+
+def _is_valid_id(raw: str) -> bool:
+    """Non-raising id shape check (unlike :func:`_valid_id`)."""
+    raw = (raw or "").strip()
+    return bool(raw) and bool(_ID_OK.match(raw)) and ".." not in raw
+
+
+def new_user_id() -> str:
+    """Collision-resistant user id (``u_<12hex>``)."""
+    return f"u_{secrets.token_hex(6)}"
 
 
 def new_workspace_id() -> str:
@@ -1042,6 +1066,11 @@ class Host:
         """Host was never migrated: no workspaces/, legacy domains on top."""
         return Workspace._is_legacy_root(self.dir)
 
+    @property
+    def users_dir(self) -> Path:
+        """User plane root ``<host>/users`` (one ``<uid>`` dir per user)."""
+        return self.dir / "users"
+
     def users_file(self, env: Mapping[str, str] | None = None) -> Path:
         env = {} if env is None else env
         raw = _clean(env, ENV_USERS_FILE)
@@ -1052,6 +1081,230 @@ class Host:
             _deprecated(ENV_USERS_FILE_LEGACY, ENV_USERS_FILE)
             return _path(legacy)
         return self.dir / "users.json"
+
+    # --- user registry ---------------------------------------------------
+
+    def owner_user_id(
+        self,
+        *,
+        create: bool = True,
+        env: Mapping[str, str] | None = None,
+    ) -> str:
+        """Owner user id for this host, converging across devices.
+
+        Precedence: ``agents.json["owner_user"]`` > first valid user id in
+        ``users.json`` > the single existing ``<host>/users/<uid>`` dir >
+        a freshly minted id (persisted when ``create=True``).
+        """
+        configured = str(host_config(self).get("owner_user") or "").strip()
+        if _is_valid_id(configured):
+            return configured
+        data = _json_dict(self.users_file(env))
+        users = data.get("users") if isinstance(data.get("users"), dict) else {}
+        for uid in users:
+            if _is_valid_id(str(uid)):
+                if create:
+                    self.set_owner_user(str(uid))
+                return str(uid)
+        if self.users_dir.is_dir():
+            candidates = [
+                child.name
+                for child in sorted(self.users_dir.iterdir())
+                if child.is_dir()
+                and _is_valid_id(child.name)
+                and (child / "user.json").is_file()
+            ]
+            if len(candidates) == 1:
+                if create:
+                    self.set_owner_user(candidates[0])
+                return candidates[0]
+        if not create:
+            return ""
+        uid = new_user_id()
+        while self.user_exists(uid):
+            uid = new_user_id()
+        self.set_owner_user(uid)
+        return uid
+
+    def set_owner_user(self, uid: str) -> str:
+        """Persist ``agents.json["owner_user"]`` atomically, preserving keys."""
+        if not _valid_id(uid):
+            raise ValueError(f"invalid user id: {uid!r}")
+        data = host_config(self)
+        data["owner_user"] = uid
+        _atomic_json_write(self.agents_json, data)
+        return uid
+
+    def user(self, uid: str) -> "User":
+        """Read ``<host>/users/<uid>/user.json`` fail-closed."""
+        if not _valid_id(uid):
+            raise ValueError(f"invalid user id: {uid!r}")
+        udir = self.users_dir / uid
+        meta = _json_dict(udir / "user.json")
+        policy_error = False
+        policy_raw = str(meta.get("sync_policy") or "").strip().lower()
+        policy = policy_raw or "local"
+        if policy not in _USER_SYNC_POLICIES:
+            policy = "local"
+            if policy_raw:
+                policy_error = True
+        hosts_raw = meta.get("sync_hosts")
+        sync_hosts: tuple[str, ...] = ()
+        if hosts_raw:
+            if isinstance(hosts_raw, list) and all(
+                isinstance(h, str) and h.strip() for h in hosts_raw
+            ):
+                sync_hosts = tuple(str(h).strip() for h in hosts_raw)
+            else:
+                policy_error = True
+        if policy == "local" and sync_hosts:
+            # local + non-empty sync_hosts is impossible by contract; a
+            # corrupt user.json fails closed to an empty allowlist.
+            sync_hosts = ()
+            policy_error = True
+        return User(
+            host=self,
+            dir=udir,
+            id=uid,
+            did=str(meta.get("did") or "").strip(),
+            display_name=str(meta.get("display_name") or "").strip(),
+            sync_policy=policy,
+            sync_hosts=sync_hosts,
+            _policy_error=policy_error,
+        )
+
+    def user_exists(self, uid: str) -> bool:
+        return _is_valid_id(uid) and (self.users_dir / uid / "user.json").is_file()
+
+    def list_users(self) -> list["User"]:
+        """All initialized users (``<host>/users/<uid>/user.json``), sorted."""
+        out: list[User] = []
+        if not self.users_dir.is_dir():
+            return out
+        for child in sorted(self.users_dir.iterdir()):
+            if (
+                child.is_dir()
+                and _is_valid_id(child.name)
+                and (child / "user.json").is_file()
+            ):
+                out.append(self.user(child.name))
+        return out
+
+    def ensure_owner_user(
+        self,
+        *,
+        did: str = "",
+        display_name: str = "",
+        env: Mapping[str, str] | None = None,
+    ) -> "User":
+        """Resolve (and lazily initialize) the owner user of this host."""
+        uid = self.owner_user_id(create=True, env=env)
+        if not self.user_exists(uid):
+            if not did:
+                data = _json_dict(self.users_file(env))
+                users = data.get("users") if isinstance(data.get("users"), dict) else {}
+                row = users.get(uid)
+                if isinstance(row, dict):
+                    did = str(row.get("did") or "").strip()
+            return self.user(uid).init(did=did, display_name=display_name)
+        return self.user(uid)
+
+    def resolve_user(
+        self,
+        raw_user: str = "",
+        *,
+        env: Mapping[str, str] | None = None,
+        create: bool = False,
+    ) -> "User":
+        """Resolve a user reference to a :class:`User`.
+
+        ``""``/``"web"``/``"local"`` mean the host owner. Explicit ids are
+        checked against ``<host>/users/<uid>`` first, then against the
+        ``users.json`` identity registry (key or alias). Unknown references
+        raise ``ValueError``.
+        """
+        env_map = os.environ if env is None else env
+        raw = (raw_user or "").strip() or _clean(env_map, ENV_USER)
+        if raw in ("", "web", "local"):
+            if create:
+                return self.ensure_owner_user(env=env_map)
+            uid = self.owner_user_id(create=False, env=env_map)
+            if uid and self.user_exists(uid):
+                return self.user(uid)
+            raise ValueError("no owner user configured on host")
+        if self.user_exists(raw):
+            return self.user(raw)
+        data = _json_dict(self.users_file(env_map))
+        users = data.get("users") if isinstance(data.get("users"), dict) else {}
+        for key, row in users.items():
+            if not isinstance(row, dict):
+                continue
+            aliases = row.get("aliases")
+            alias_match = isinstance(aliases, list) and raw in [
+                str(a).strip() for a in aliases
+            ]
+            if raw == str(key) or alias_match:
+                uid = str(key)
+                if not _is_valid_id(uid):
+                    continue
+                if create and not self.user_exists(uid):
+                    self.user(uid).init(did=str(row.get("did") or "").strip())
+                if self.user_exists(uid):
+                    return self.user(uid)
+                raise ValueError(f"user not initialized on host: {uid!r}")
+        raise ValueError(f"unknown user id: {raw!r}")
+
+    def update_user(
+        self,
+        uid: str,
+        *,
+        did: str | None = _UNSET,
+        display_name: str | None = _UNSET,
+        sync_policy: str | None = _UNSET,
+        sync_hosts: "list | tuple | None" = _UNSET,
+    ) -> "User":
+        """Atomically patch ``user.json`` with fail-closed sync validation.
+        Omitted fields (``_UNSET``) keep their stored values; explicit
+        values — including empty ones — overwrite."""
+        if not self.user_exists(uid):
+            raise ValueError(f"unknown user id: {uid!r}")
+        meta = _json_dict(self.users_dir / uid / "user.json")
+        if did is not _UNSET:
+            meta["did"] = (did or "").strip()
+        if display_name is not _UNSET:
+            meta["display_name"] = (display_name or "").strip()
+        policy = str(meta.get("sync_policy") or "local").strip().lower()
+        if sync_policy is not _UNSET:
+            if sync_policy is None or not str(sync_policy).strip():
+                policy = "local"
+            else:
+                policy = str(sync_policy).strip().lower()
+        hosts_val = meta.get("sync_hosts")
+        hosts_list = list(hosts_val) if isinstance(hosts_val, list) else []
+        if sync_hosts is not _UNSET:
+            hosts_list = (
+                []
+                if sync_hosts is None
+                else [str(h).strip() for h in sync_hosts if str(h).strip()]
+            )
+        if policy not in _USER_SYNC_POLICIES:
+            raise ValueError(
+                f"invalid user sync_policy: {policy!r} "
+                "(must be 'local' or 'synced'; user stores can never be shared)"
+            )
+        if policy == "local" and hosts_list:
+            raise ValueError(
+                "sync_policy 'local' forbids non-empty sync_hosts; "
+                "set sync_policy='synced' explicitly"
+            )
+        meta["sync_policy"] = policy
+        if hosts_list:
+            meta["sync_hosts"] = hosts_list
+        else:
+            meta.pop("sync_hosts", None)
+        meta.setdefault("id", uid)
+        _atomic_json_write(self.users_dir / uid / "user.json", meta)
+        return self.user(uid)
 
     # --- host-local repo checkouts (host_paths.json) --------------------
 
@@ -1534,15 +1787,29 @@ class Host:
             pass  # container cleanup is best-effort; the sweep handles strays
         if hard:
             shutil.rmtree(root)
-            return root
-        trash = self._workspaces_dir(env) / ".trash"
-        trash.mkdir(exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        dst = trash / f"{ws_id}-{stamp}"
-        while dst.exists():
-            dst = trash / f"{ws_id}-{stamp}-{secrets.token_hex(2)}"
-        shutil.move(str(root), str(dst))
-        return dst
+            result = root
+        else:
+            trash = self._workspaces_dir(env) / ".trash"
+            trash.mkdir(exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+            dst = trash / f"{ws_id}-{stamp}"
+            while dst.exists():
+                dst = trash / f"{ws_id}-{stamp}-{secrets.token_hex(2)}"
+            shutil.move(str(root), str(dst))
+            result = dst
+        # Never leave a dangling default_workspace behind: re-point to the
+        # next remaining workspace or drop the key when none are left.
+        data = host_config(self)
+        if str(data.get("default_workspace") or "").strip() == ws_id:
+            remaining = self.list_workspaces(env=env)
+            if remaining:
+                data["default_workspace"] = sorted(
+                    remaining, key=lambda w: w.dir.name
+                )[0].id
+            else:
+                data.pop("default_workspace", None)
+            _atomic_json_write(self.agents_json, data)
+        return result
 
     def _archive_target(
         self, archive_id: str, *, env: Mapping[str, str] | None = None
@@ -1620,6 +1887,207 @@ class Host:
         target = self._archive_target(archive_id, env=env)
         shutil.rmtree(target)
         return target
+
+
+@dataclass(frozen=True)
+class User:
+    """The user plane: ``<host>/users/<uid>/`` — identity, memory, rules,
+    skills and persona templates a human carries across workspaces.
+
+    Orthogonal to the disposable workspace plane. A user store can never be
+    shared (``sync_policy`` is ``local`` or ``synced`` only) and never
+    enters a shared or multi-member workspace env (zero exceptions).
+    """
+
+    host: "Host"
+    dir: Path
+    id: str
+    did: str = ""
+    display_name: str = ""
+    sync_policy: str = "local"  # "local" | "synced" only
+    sync_hosts: tuple[str, ...] = ()
+    _policy_error: bool = field(default=False, repr=False, compare=False)
+
+    # --- domains -------------------------------------------------------
+
+    @property
+    def memory(self) -> Path:
+        return self.dir / "memory"
+
+    @property
+    def rules(self) -> Path:
+        return self.dir / "rules"
+
+    @property
+    def skills(self) -> Path:
+        return self.dir / "skills"
+
+    @property
+    def persona_templates(self) -> Path:
+        return self.dir / "persona-templates"
+
+    @property
+    def user_file(self) -> Path:
+        return self.dir / "user.json"
+
+    @property
+    def config(self) -> Path:
+        return self.dir / "config.json"
+
+    @property
+    def store_db(self) -> Path:
+        """User-store SQLite path contract (never synced raw, never shell-
+        writable — ``denied_paths`` guards it like ``ws.store_db``)."""
+        return self.dir / "store.db"
+
+    @property
+    def store(self) -> Path:
+        return self.store_db
+
+    @property
+    def calendar(self) -> Path:
+        return self.dir / "calendar.json"
+
+    @property
+    def profile(self) -> Path:
+        return self.memory / "profile.md"
+
+    @property
+    def user_md(self) -> Path:
+        return self.memory / "USER.md"
+
+    @property
+    def projects_md(self) -> Path:
+        return self.memory / "PROJECTS.md"
+
+    def domain(self, name: str) -> Path:
+        key = (name or "").strip().lower()
+        if key in USER_DIR_DOMAINS:
+            return self.dir / key
+        table = {
+            "config": self.config,
+            "store": self.store_db,
+            "calendar": self.calendar,
+            "profile": self.profile,
+            "user": self.user_file,
+        }
+        if key in table:
+            return table[key]
+        raise KeyError(f"unknown user domain: {name}")
+
+    # --- sync policy -----------------------------------------------------
+
+    @property
+    def policy_error(self) -> bool:
+        """True when the on-disk ``user.json`` carried malformed sync state
+        and this view failed closed (``local``/empty hosts)."""
+        return self._policy_error
+
+    def is_syncable(self) -> bool:
+        return self.sync_policy == "synced"
+
+    def allows_device(self, device_id: str) -> bool:
+        """Whether a sync host/device id may replicate this user store."""
+        device_id = (device_id or "").strip()
+        if not device_id or self.sync_policy != "synced":
+            return False
+        if not self.sync_hosts:
+            return False
+        return device_id in self.sync_hosts
+
+    # --- lifecycle -------------------------------------------------------
+
+    def init(
+        self,
+        *,
+        did: str = "",
+        display_name: str = "",
+        sync_policy: str | None = None,
+        sync_hosts: Iterable[str] | None = None,
+    ) -> "User":
+        """Lazy init: create ``<uid>/`` and write ``user.json`` only —
+        never pre-creates empty domain dirs."""
+        policy = (
+            str(sync_policy).strip().lower()
+            if sync_policy is not None
+            else (self.sync_policy or "local")
+        )
+        if policy not in _USER_SYNC_POLICIES:
+            raise ValueError(
+                f"invalid user sync_policy: {policy!r} "
+                "(must be 'local' or 'synced'; user stores can never be shared)"
+            )
+        hosts = (
+            tuple(str(h).strip() for h in sync_hosts if str(h).strip())
+            if sync_hosts is not None
+            else self.sync_hosts
+        )
+        if policy == "local" and hosts:
+            raise ValueError(
+                "sync_policy 'local' forbids non-empty sync_hosts; "
+                "set sync_policy='synced' explicitly"
+            )
+        self.dir.mkdir(parents=True, exist_ok=True)
+        meta: dict = {}
+        if self.user_file.is_file():
+            try:
+                prev = json.loads(self.user_file.read_text(encoding="utf-8"))
+                if isinstance(prev, dict):
+                    meta.update(prev)
+            except (OSError, json.JSONDecodeError):
+                pass
+        meta["id"] = self.id
+        meta["did"] = did or self.did or str(meta.get("did") or "")
+        meta["display_name"] = (
+            display_name
+            or self.display_name
+            or str(meta.get("display_name") or "")
+        )
+        meta["created_at"] = meta.get("created_at") or datetime.now(
+            timezone.utc
+        ).isoformat()
+        meta["sync_policy"] = policy
+        if hosts:
+            meta["sync_hosts"] = list(hosts)
+        else:
+            meta.pop("sync_hosts", None)
+        _atomic_json_write(self.user_file, meta)
+        return replace(
+            self,
+            did=meta["did"],
+            display_name=meta["display_name"],
+            sync_policy=policy,
+            sync_hosts=hosts,
+        )
+
+    # --- reporting -------------------------------------------------------
+
+    def to_dict(self) -> dict:
+        return {
+            "host": str(self.host.dir),
+            "dir": str(self.dir),
+            "id": self.id,
+            "did": self.did,
+            "display_name": self.display_name,
+            "sync_policy": self.sync_policy,
+            "sync_hosts": list(self.sync_hosts),
+            "domains": {name: str(self.domain(name)) for name in USER_DIR_DOMAINS},
+            "config": str(self.config),
+            "store": str(self.store_db),
+            "calendar": str(self.calendar),
+            "profile": str(self.profile),
+            "user_md": str(self.user_md),
+            "projects_md": str(self.projects_md),
+        }
+
+    @classmethod
+    def from_env(
+        cls, env: Mapping[str, str] | None = None, *, create: bool = True
+    ) -> "User":
+        """Resolve the active user purely from env (``AGENTS_HOST_DIR`` /
+        ``AGENTS_USER``), defaulting to the host owner."""
+        env_map = os.environ if env is None else env
+        return Host.from_env(env_map).resolve_user(env=env_map, create=create)
 
 
 @dataclass(frozen=True)
@@ -2149,6 +2617,20 @@ class Workspace:
         """Every env var the resolver owns (set or removed by ``env()``)."""
         return tuple(sorted(_ENV_KEYS))
 
+    def is_shared(self) -> bool:
+        """True when this workspace is multi-party: either explicitly
+        ``sync_policy == "shared"`` or more than one member is registered.
+        Shared workspaces are a zero-exception privacy boundary for the
+        user plane."""
+        if self.sync_policy == "shared":
+            return True
+        try:
+            from .members import read_members
+
+            return len(read_members(self)) > 1
+        except Exception:  # noqa: BLE001 - unreadable members is solo, not shared
+            return False
+
     def env(
         self,
         base: Mapping[str, str] | None = None,
@@ -2158,6 +2640,7 @@ class Workspace:
         role: str = "default",
         provider_key_env: str = "",
         extra_allow: Iterable[str] = (),
+        user: "str | User | None" = None,
     ) -> dict[str, str]:
         """Process env for a turn or job inside this workspace.
 
@@ -2308,6 +2791,22 @@ class Workspace:
         for legacy in ("AGENTS_BROWSER_PROFILE", "AGENTS_BROWSER_SESSION"):
             if raw_base.get(legacy):
                 out[legacy] = raw_base[legacy]
+        # User-plane export — zero-exception privacy gate: containers and
+        # shared/multi-member workspaces NEVER receive the user identity,
+        # even when a caller passed one explicitly or inherited it in base.
+        if role != "container" and not self.is_shared():
+            active: User | None = None
+            if isinstance(user, User):
+                active = user
+            elif isinstance(user, str) and user.strip():
+                active = self.host.resolve_user(user, create=False)
+            else:
+                uid = self.host.owner_user_id(create=False)
+                if uid and self.host.user_exists(uid):
+                    active = self.host.user(uid)
+            if active is not None:
+                out[ENV_USER] = active.id
+                out[ENV_USER_DIR] = str(active.dir)
         return out
 
     # --- reporting -----------------------------------------------------
@@ -2348,7 +2847,7 @@ def denied_paths(ws: Workspace, env: Mapping[str, str] | None = None) -> list[Pa
     """
     host = ws.host
     env_map = ws.source_env if env is None and ws.source_env else env
-    return [
+    out = [
         host.keys,
         host.secrets,
         host.secrets_dir,
@@ -2370,6 +2869,27 @@ def denied_paths(ws: Workspace, env: Mapping[str, str] | None = None) -> list[Pa
         ws.workspace_file,
         ws.store_db,
     ]
+    if ws.is_shared():
+        # Zero-exception privacy boundary: in a shared or multi-member
+        # workspace every user store is unreachable, no matter who asks.
+        out.append(host.users_dir)
+    else:
+        active_uid = _clean(env_map or {}, ENV_USER)
+        if not active_uid:
+            try:
+                active_uid = host.owner_user_id(create=False, env=env_map)
+            except Exception:  # noqa: BLE001 - no config is no active user
+                active_uid = ""
+        if host.users_dir.is_dir():
+            for child in sorted(host.users_dir.iterdir()):
+                if child.is_dir() and child.name != active_uid:
+                    # Isolate other users' planes on multi-user hosts.
+                    out.append(child)
+        if active_uid and host.user_exists(active_uid):
+            # Never let shell tools corrupt the user SQLite DB (same
+            # contract as ws.store_db above).
+            out.append(host.users_dir / active_uid / "store.db")
+    return out
 
 
 def allowed_roots(ws: Workspace, env: Mapping[str, str] | None = None) -> list[Path]:
