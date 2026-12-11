@@ -47,6 +47,12 @@ for solo workspaces and non-container roles. There are no exceptions:
 - **Shared workspaces** (`sync_policy = "shared"` **or** more than one
   member in `members.json`) never receive them — not even when a caller
   passes `user=` explicitly or inherits the vars in `base`.
+- The member count is fail-closed: a corrupt, unreadable, or malformed
+  `members.json` can conceal member rows, so `is_shared()` treats it as
+  **shared** (maximum privacy). Only a *missing* file is a legitimately
+  empty registry. Privacy gates count via `read_members_strict()`;
+  `read_members()` stays the tolerant best-effort listing for display
+  and read-only lookups, and is useless for counting by design.
 - `denied_paths(ws)` blocks **all** of `<host>/users/` in shared
   workspaces; in solo workspaces it isolates other users' dirs and the
   active user's `store.db` (same contract as `ws/store.db`).

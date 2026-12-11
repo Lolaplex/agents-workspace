@@ -17,6 +17,8 @@ from .workspace import Workspace, _valid_id
 
 __all__ = [
     "read_members",
+    "read_members_strict",
+    "MembersCorruptError",
     "write_members",
     "member_role",
     "add_member",
@@ -33,6 +35,18 @@ __all__ = [
     "validate_member_profile",
     "set_member_profile",
 ]
+
+
+class MembersCorruptError(ValueError):
+    """``members.json`` exists but is not a well-formed registry.
+
+    Raised by :func:`read_members_strict` when the file is unreadable, is
+    not valid JSON, is not shaped as ``{"members": [...]}``, or carries a
+    row that is not a dict with a truthy id. Corruption can conceal member
+    rows the tolerant reader would silently drop, so privacy gates must
+    treat it as shared (fail closed) — never as an empty registry.
+    """
+
 
 _PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _TEXT_CLAIM_KEYS = ("username", "display_name", "server_nick")
@@ -215,18 +229,63 @@ def _write(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 def read_members(ws: Workspace) -> list[dict[str, Any]]:
-    """Member rows ``[{id, role, did?}]``; empty list when absent/corrupt."""
+    """Member rows ``[{id, role, did?}]``; empty list when absent/corrupt.
+
+    Best-effort listing for display and read-only lookups: row-level
+    corruption is silently dropped and file-level corruption reads as an
+    empty registry. That makes this API useless for counting members —
+    privacy gates and read-modify-write mutations must use
+    :func:`read_members_strict`, which refuses to guess.
+    """
     path = ws.members
     if not path.is_file():
         return []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return []
     rows = data.get("members") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         return []
     return [m for m in rows if isinstance(m, dict) and m.get("id")]
+
+
+def read_members_strict(ws: Workspace) -> list[dict[str, Any]]:
+    """Member rows, or :class:`MembersCorruptError` when the registry is corrupt.
+
+    A missing file is a legitimate empty registry (``[]`` — no rows were
+    written yet). An existing file must be exactly the written shape —
+    ``{"members": [...]}`` with every row a dict carrying a truthy id.
+    Anything else (unreadable, malformed JSON, wrong top-level type, a
+    non-list ``members`` value, a non-dict or id-less row) can conceal
+    member rows, so it is corruption, never a partially valid listing.
+    """
+    path = ws.members
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError) as exc:
+        raise MembersCorruptError(
+            f"members registry is unreadable: {exc}"
+        ) from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise MembersCorruptError(
+            f"members registry is malformed JSON: {exc}"
+        ) from exc
+    rows = data.get("members") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        raise MembersCorruptError(
+            'members registry top level is not {"members": [...]}'
+        )
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or not row.get("id"):
+            raise MembersCorruptError(
+                f"members registry row {index} is not a member object"
+            )
+    return list(rows)
 
 
 def _active_binding_key(binding: dict[str, Any]) -> tuple[str, str]:
@@ -315,7 +374,7 @@ def upsert_known_as(
     """Attach or replace one provider binding on an existing member."""
     uid = _member_id(user_id)
     checked = validate_known_as_binding(binding)
-    rows = read_members(ws)
+    rows = read_members_strict(ws)
     for idx, member in enumerate(rows):
         if str(member.get("id") or "") != uid:
             continue
@@ -357,7 +416,7 @@ def revoke_known_as(
     uid = _member_id(user_id)
     wanted_provider = str(provider or "").strip().lower()
     wanted_subject = str(subject or "").strip()
-    rows = read_members(ws)
+    rows = read_members_strict(ws)
     changed = False
     stamp = str(revoked_at or "").strip() or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     for idx, member in enumerate(rows):
@@ -395,7 +454,7 @@ def set_member_profile(
     an existing member. Raises ``KeyError`` for unknown members."""
     uid = _member_id(user_id)
     checked = validate_member_profile(profile or {})
-    rows = read_members(ws)
+    rows = read_members_strict(ws)
     for idx, member in enumerate(rows):
         if str(member.get("id") or "") != uid:
             continue
@@ -413,10 +472,16 @@ def set_member_profile(
 def add_member(
     ws: Workspace, user_id: str, *, role: str = "member", did: str = ""
 ) -> dict[str, Any]:
-    """Upsert one member; role/did changes preserve existing provider bindings."""
+    """Upsert one member; role/did changes preserve existing provider bindings.
+
+    Reads strict: rewriting the registry from a tolerant read of a corrupt
+    file would silently destroy the member rows corruption concealed —
+    and a registry rebuilt below two members flips the shared-workspace
+    privacy gate open. Repair a corrupt file explicitly instead.
+    """
     existing: dict[str, Any] = {}
     rows = []
-    for row in read_members(ws):
+    for row in read_members_strict(ws):
         if row.get("id") == user_id:
             existing = dict(row)
             continue
@@ -436,7 +501,7 @@ def add_member(
 
 
 def remove_member(ws: Workspace, user_id: str) -> bool:
-    rows = read_members(ws)
+    rows = read_members_strict(ws)
     kept = [m for m in rows if m.get("id") != user_id]
     if len(kept) == len(rows):
         return False
@@ -463,7 +528,7 @@ def migrate_members(
                 users = data["users"]
         except (OSError, json.JSONDecodeError):
             pass
-    rows = read_members(ws)
+    rows = read_members_strict(ws)
     have = {str(m.get("id")) for m in rows}
     has_owner = any(m.get("role") == "owner" for m in rows)
     for uid, rec in users.items():
@@ -487,4 +552,4 @@ def migrate_members(
         )
         have.add(uid)
     write_members(ws, rows)
-    return read_members(ws)
+    return read_members_strict(ws)
