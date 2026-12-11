@@ -2621,15 +2621,20 @@ class Workspace:
         """True when this workspace is multi-party: either explicitly
         ``sync_policy == "shared"`` or more than one member is registered.
         Shared workspaces are a zero-exception privacy boundary for the
-        user plane."""
+        user plane.
+
+        Fail closed: a corrupt, unreadable, or malformed ``members.json``
+        can conceal member rows, so it counts as shared (maximum privacy).
+        Only a MISSING registry is a legitimately empty one — and the
+        strict count is the only count this gate may trust."""
         if self.sync_policy == "shared":
             return True
         try:
-            from .members import read_members
+            from .members import read_members_strict
 
-            return len(read_members(self)) > 1
-        except Exception:  # noqa: BLE001 - unreadable members is solo, not shared
-            return False
+            return len(read_members_strict(self)) > 1
+        except Exception:  # noqa: BLE001 - fail closed: unreadable members is shared, not solo
+            return True
 
     def env(
         self,

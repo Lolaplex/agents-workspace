@@ -14,11 +14,14 @@ from agents_workspace.members import (
     member_role,
     migrate_members,
     read_members,
+    read_members_strict,
     remove_member,
     revoke_known_as,
+    set_member_profile,
     upsert_known_as,
     validate_known_as_binding,
     write_members,
+    MembersCorruptError,
 )
 
 
@@ -206,6 +209,193 @@ class Members(unittest.TestCase):
         rows = migrate_members(
             self.ws, self.ws.dir / "missing.json")
         self.assertEqual(rows, [])
+
+
+class MembersStrict(unittest.TestCase):
+    """Strict registry reads: corruption must never read as an empty registry."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.host = Host(dir=Path(self._tmp.name) / "host")
+        self.ws = self.host.create("demo")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _write_raw(self, text: str) -> None:
+        self.ws.members.write_text(text, encoding="utf-8")
+
+    def test_missing_file_is_empty_registry_not_corruption(self):
+        self.assertFalse(self.ws.members.exists())
+        self.assertEqual(read_members_strict(self.ws), [])
+        self.assertEqual(read_members(self.ws), [])
+
+    def test_valid_empty_members_list(self):
+        self._write_raw('{"members": []}\n')
+        self.assertEqual(read_members_strict(self.ws), [])
+        self.assertEqual(read_members(self.ws), [])
+
+    def test_valid_rows_roundtrip_strict(self):
+        add_member(self.ws, "u_felix", role="owner", did="did:key:z1")
+        rows = read_members_strict(self.ws)
+        self.assertEqual(rows[0]["id"], "u_felix")
+        self.assertEqual(rows[0]["role"], "owner")
+
+    def test_extra_top_level_keys_are_not_corruption(self):
+        # The members list is fully visible; unknown siblings hide nothing.
+        self._write_raw('{"members": [], "sync_meta": {"rev": 3}}\n')
+        self.assertEqual(read_members_strict(self.ws), [])
+
+    def test_empty_file_is_corrupt(self):
+        self._write_raw("")
+        with self.assertRaises(MembersCorruptError):
+            read_members_strict(self.ws)
+        self.assertEqual(read_members(self.ws), [])
+
+    def test_whitespace_only_file_is_corrupt(self):
+        self._write_raw("  \n\t\n")
+        with self.assertRaises(MembersCorruptError):
+            read_members_strict(self.ws)
+
+    def test_malformed_json_is_corrupt(self):
+        self._write_raw('{"members": [{"id": "u_felix", "role": "owner"},')
+        with self.assertRaises(MembersCorruptError):
+            read_members_strict(self.ws)
+        self.assertEqual(read_members(self.ws), [])
+
+    def test_invalid_utf8_is_corrupt_not_a_crash(self):
+        # undecodable bytes are corruption — and must not escape the
+        # tolerant reader as a raw UnicodeDecodeError either
+        self.ws.members.write_bytes(b'\xff\xfe{"members":\x81}')
+        with self.assertRaises(MembersCorruptError):
+            read_members_strict(self.ws)
+        self.assertEqual(read_members(self.ws), [])
+
+    def test_bare_list_top_level_is_corrupt(self):
+        # Never the written shape: rows in a bare list are invisible to the
+        # tolerant reader, so even an empty one is malformed input.
+        self._write_raw('[{"id": "u_felix", "role": "owner"}]\n')
+        with self.assertRaises(MembersCorruptError):
+            read_members_strict(self.ws)
+        self.assertEqual(read_members(self.ws), [])
+        self._write_raw("[]\n")
+        with self.assertRaises(MembersCorruptError):
+            read_members_strict(self.ws)
+
+    def test_scalar_top_level_is_corrupt(self):
+        for raw in ('"members"', "42", "null", "true"):
+            self._write_raw(raw)
+            with self.assertRaises(MembersCorruptError, msg=raw):
+                read_members_strict(self.ws)
+
+    def test_members_value_wrong_type_is_corrupt(self):
+        # dict instead of list — the shape the tolerant reader drops silently
+        self._write_raw('{"members": {"u_felix": {"role": "owner"}}}\n')
+        with self.assertRaises(MembersCorruptError):
+            read_members_strict(self.ws)
+        self.assertEqual(read_members(self.ws), [])
+        self._write_raw('{"members": null}\n')
+        with self.assertRaises(MembersCorruptError):
+            read_members_strict(self.ws)
+
+    def test_missing_members_key_is_corrupt(self):
+        # write_members never emits this; the key cannot legitimately vanish
+        self._write_raw("{}\n")
+        with self.assertRaises(MembersCorruptError):
+            read_members_strict(self.ws)
+
+    def test_partially_corrupt_rows_fail_strict_but_tolerant_keeps_subset(self):
+        self._write_raw(json.dumps({"members": [
+            {"id": "u_felix", "role": "owner"},
+            "garbage-row",
+        ]}) + "\n")
+        with self.assertRaises(MembersCorruptError):
+            read_members_strict(self.ws)
+        # tolerant best-effort contract unchanged: valid subset survives
+        rows = read_members(self.ws)
+        self.assertEqual([m["id"] for m in rows], ["u_felix"])
+
+    def test_id_less_row_is_corrupt(self):
+        # a member row whose id was lost still evidences a member
+        self._write_raw('{"members": [{"role": "owner"}]}\n')
+        with self.assertRaises(MembersCorruptError):
+            read_members_strict(self.ws)
+        self.assertEqual(read_members(self.ws), [])
+
+    def test_members_path_is_directory_is_corrupt(self):
+        self.ws.members.mkdir()
+        with self.assertRaises(MembersCorruptError):
+            read_members_strict(self.ws)
+        self.assertEqual(read_members(self.ws), [])
+
+    def test_corrupt_error_is_value_error(self):
+        self._write_raw("{corrupt")
+        with self.assertRaises(ValueError):
+            read_members_strict(self.ws)
+
+
+class MembersMutationStrict(unittest.TestCase):
+    """Read-modify-write operations must refuse a corrupt registry: rewriting
+    from a tolerant read would silently destroy concealed member rows."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.host = Host(dir=Path(self._tmp.name) / "host")
+        self.ws = self.host.create("demo")
+        self.ws.members.write_text("{corrupt", encoding="utf-8")
+        self.corrupt_bytes = self.ws.members.read_bytes()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _assert_untouched(self):
+        self.assertEqual(self.ws.members.read_bytes(), self.corrupt_bytes)
+
+    def test_add_member_refuses_corrupt_registry(self):
+        with self.assertRaises(MembersCorruptError):
+            add_member(self.ws, "u_felix", role="owner")
+        self._assert_untouched()
+
+    def test_remove_member_refuses_corrupt_registry(self):
+        with self.assertRaises(MembersCorruptError):
+            remove_member(self.ws, "u_felix")
+        self._assert_untouched()
+
+    def test_upsert_known_as_refuses_corrupt_registry(self):
+        with self.assertRaises(MembersCorruptError):
+            upsert_known_as(
+                self.ws, "u_felix", {"provider": "discord", "subject": "1"})
+        self._assert_untouched()
+
+    def test_revoke_known_as_refuses_corrupt_registry(self):
+        with self.assertRaises(MembersCorruptError):
+            revoke_known_as(self.ws, "u_felix", "discord", "1")
+        self._assert_untouched()
+
+    def test_set_member_profile_refuses_corrupt_registry(self):
+        with self.assertRaises(MembersCorruptError):
+            set_member_profile(self.ws, "u_felix", {"display_name": "X"})
+        self._assert_untouched()
+
+    def test_migrate_members_refuses_corrupt_registry(self):
+        users_file = self.ws.dir / "users.json"
+        users_file.write_text(
+            json.dumps({"users": {"u_felix": {"id": "u_felix"}}}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(MembersCorruptError):
+            migrate_members(self.ws, users_file)
+        self._assert_untouched()
+
+    def test_write_members_is_the_repair_path(self):
+        # pure write, no read: the operator repair for a corrupt registry
+        write_members(self.ws, [{"id": "u_felix", "role": "owner"}])
+        self.assertEqual(read_members_strict(self.ws)[0]["id"], "u_felix")
+
+    def test_readonly_lookups_stay_tolerant_and_fail_closed(self):
+        # "" / None is the no-privilege answer — already the closed direction
+        self.assertEqual(member_role(self.ws, "u_felix"), "")
+        self.assertIsNone(find_member_by_known_as(self.ws, "discord", "1"))
 
 
 if __name__ == "__main__":

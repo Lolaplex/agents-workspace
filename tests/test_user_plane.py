@@ -297,6 +297,91 @@ class TestPrivacyGate(UserPlaneTestCase):
         dp = denied_paths(ws, env={})
         self.assertIn(host.users_dir, dp)
 
+    def test_missing_members_file_is_legitimate_solo(self):
+        host, ws, uid = self.make_solo()
+        self.assertFalse(ws.members.exists())
+        self.assertFalse(ws.is_shared())
+        env = ws.env({}, role="turn")
+        self.assertEqual(env.get(ENV_USER), uid)
+
+    def test_empty_members_list_is_solo(self):
+        host, ws, uid = self.make_solo()
+        ws.members.write_text('{"members": []}\n', encoding="utf-8")
+        self.assertFalse(ws.is_shared())
+        env = ws.env({}, role="turn")
+        self.assertEqual(env.get(ENV_USER), uid)
+
+    def test_single_member_is_solo(self):
+        host, ws, uid = self.make_solo()
+        add_member(ws, uid, role="owner")
+        self.assertFalse(ws.is_shared())
+        env = ws.env({}, role="turn")
+        self.assertEqual(env.get(ENV_USER), uid)
+
+    def assert_corrupt_members_fails_closed(self, host, ws, uid):
+        self.assertTrue(ws.is_shared())
+        # even an explicit caller-passed user never crosses the gate
+        env = ws.env({}, role="turn", user=host.user(uid))
+        self.assertNotIn(ENV_USER, env)
+        self.assertNotIn(ENV_USER_DIR, env)
+        base = {ENV_USER: uid, ENV_USER_DIR: str(host.users_dir / uid)}
+        env = ws.env(base, role="turn")
+        self.assertNotIn(ENV_USER, env)
+        self.assertNotIn(ENV_USER_DIR, env)
+        dp = denied_paths(ws, env={})
+        self.assertIn(host.users_dir, dp)
+
+    def test_corrupt_members_json_fails_closed(self):
+        host, ws, uid = self.make_solo()
+        ws.members.write_text('{"members": [{"id": "u_x", "role": "owner"},', encoding="utf-8")
+        self.assert_corrupt_members_fails_closed(host, ws, uid)
+
+    def test_empty_members_file_fails_closed(self):
+        host, ws, uid = self.make_solo()
+        ws.members.write_text("", encoding="utf-8")
+        self.assert_corrupt_members_fails_closed(host, ws, uid)
+
+    def test_binary_garbage_members_file_fails_closed(self):
+        host, ws, uid = self.make_solo()
+        ws.members.write_bytes(b"\xff\xfe\x00not utf-8\x81")
+        self.assertTrue(ws.is_shared())
+        env = ws.env({}, role="turn")
+        self.assertNotIn(ENV_USER, env)
+
+    def test_wrong_shape_members_file_fails_closed(self):
+        host, ws, uid = self.make_solo()
+        # a bare list of two members — invisible to the tolerant reader,
+        # so the file is corrupt, not empty: the gate must not open
+        ws.members.write_text(
+            '[{"id": "u_a", "role": "owner"}, {"id": "u_b", "role": "member"}]',
+            encoding="utf-8",
+        )
+        self.assert_corrupt_members_fails_closed(host, ws, uid)
+
+    def test_members_dict_instead_of_list_fails_closed(self):
+        host, ws, uid = self.make_solo()
+        ws.members.write_text(
+            '{"members": {"u_a": {"role": "owner"}}}', encoding="utf-8"
+        )
+        self.assert_corrupt_members_fails_closed(host, ws, uid)
+
+    def test_partially_corrupt_members_rows_fail_closed(self):
+        host, ws, uid = self.make_solo()
+        ws.members.write_text(
+            json.dumps({"members": [{"id": uid, "role": "owner"}, "garbage-row"]}),
+            encoding="utf-8",
+        )
+        self.assert_corrupt_members_fails_closed(host, ws, uid)
+
+    def test_repaired_members_file_reopens_solo_gate(self):
+        host, ws, uid = self.make_solo()
+        ws.members.write_text("{corrupt", encoding="utf-8")
+        self.assertTrue(ws.is_shared())
+        write_members(ws, [{"id": uid, "role": "owner"}])
+        self.assertFalse(ws.is_shared())
+        env = ws.env({}, role="turn")
+        self.assertEqual(env.get(ENV_USER), uid)
+
     def test_solo_denied_paths_isolate_users(self):
         host, ws, uid = self.make_solo()
         other = "u_eeeeffff0001"
