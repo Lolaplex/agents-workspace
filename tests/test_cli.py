@@ -57,40 +57,76 @@ class TestCli(unittest.TestCase):
     def test_create_and_list(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {"AGENTS_HOST_DIR": tmp}
-            code, out = _run(["create", "a", "--label", "personal"], env)
+            code, out = _run(["create", "personal"], env)
             self.assertEqual(code, 0)
             data = json.loads(out)
+            # Universal minting: the positional is the label, the id is
+            # always a minted ws_<12hex> — never the typed string.
             self.assertEqual(data["label"], "personal")
-            self.assertEqual(data["id"], "a")
-            ws_dir = Path(tmp) / "workspaces" / "a"
+            self.assertRegex(data["id"], r"^ws_[0-9a-f]{12}$")
+            self.assertNotEqual(data["id"], "personal")
+            ws_dir = Path(tmp) / "workspaces" / data["id"]
             self.assertTrue((ws_dir / "workspace.json").is_file())
             self.assertTrue(
                 (ws_dir / "personas" / "default" / "persona.json").is_file()
             )
             code, out = _run(["list"], env)
             self.assertEqual(code, 0)
-            self.assertIn("a", out)
+            self.assertIn(data["id"], out)
+            self.assertIn("personal", out)
             # CLI prints the canonical on-disk casing; tempfile keeps the
             # env-var casing (Temp vs TEMP) — same directory on Windows.
             self.assertIn(os.path.normcase(str(ws_dir)), os.path.normcase(out))
 
+    def test_create_mints_unique_ids_for_identical_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"AGENTS_HOST_DIR": tmp}
+            code, out_one = _run(["create", "dup"], env)
+            self.assertEqual(code, 0)
+            code, out_two = _run(["create", "dup"], env)
+            self.assertEqual(code, 0)
+            one = json.loads(out_one)
+            two = json.loads(out_two)
+            self.assertEqual(one["label"], two["label"])
+            self.assertNotEqual(one["id"], two["id"])
+
+    def test_create_conflicting_labels_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"AGENTS_HOST_DIR": tmp}
+            code, _ = _run(["create", "one", "--label", "two"], env)
+            self.assertEqual(code, 2)
+
+    def test_create_freeform_unicode_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"AGENTS_HOST_DIR": tmp}
+            code, out = _run(["create", "mein projekt ü.ä"], env)
+            self.assertEqual(code, 0)
+            data = json.loads(out)
+            self.assertEqual(data["label"], "mein projekt ü.ä")
+            self.assertRegex(data["id"], r"^ws_[0-9a-f]{12}$")
+
+    def _create_minted(self, env: dict[str, str], label: str = "x") -> str:
+        code, out = _run(["create", label], env)
+        self.assertEqual(code, 0)
+        return json.loads(out)["id"]
+
     def test_show_and_env(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {"AGENTS_HOST_DIR": tmp}
-            _run(["create", "a"], env)
-            code, out = _run(["show", "a", "--json"], env)
+            ws_id = self._create_minted(env)
+            code, out = _run(["show", ws_id, "--json"], env)
             self.assertEqual(code, 0)
-            self.assertEqual(json.loads(out)["id"], "a")
-            code, out = _run(["env", "a"], env)
+            self.assertEqual(json.loads(out)["id"], ws_id)
+            code, out = _run(["env", ws_id], env)
             self.assertEqual(code, 0)
             lines = dict(
                 line.split("=", 1) for line in out.strip().splitlines()
             )
-            self.assertEqual(lines["AGENTS_WORKSPACE"], "a")
+            self.assertEqual(lines["AGENTS_WORKSPACE"], ws_id)
             self.assertEqual(lines["AGENTS_HOST_DIR"], str(Path(tmp).resolve()))
             self.assertEqual(
                 lines["AGENTS_MEMORY_DIR"],
-                str(Path(tmp).resolve() / "workspaces" / "a" / "memory"),
+                str(Path(tmp).resolve() / "workspaces" / ws_id / "memory"),
             )
             self.assertNotIn("AGENTS_HOME", lines)
             self.assertNotIn("AGENTS_WORKSPACE_ROOT", lines)
@@ -131,22 +167,22 @@ class TestCli(unittest.TestCase):
     def test_secrets_set_list_unset_and_doctor(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {"AGENTS_HOST_DIR": tmp, "AGENTS_KEYRING": "0"}
-            _run(["create", "a"], env)
+            ws_id = self._create_minted(env)
             code, out = _run(
                 ["secrets", "set", "OPENAI_API_KEY", "--scope", "workspace",
-                 "--workspace", "a", "--value", "secret-val-123"],
+                 "--workspace", ws_id, "--value", "secret-val-123"],
                 env,
             )
             self.assertEqual(code, 0, out)
             self.assertNotIn("secret-val-123", out)
-            code, out = _run(["secrets", "list", "--workspace", "a"], env)
+            code, out = _run(["secrets", "list", "--workspace", ws_id], env)
             self.assertEqual(code, 0)
             self.assertEqual(out.strip(), "OPENAI_API_KEY")
             code, out = _run(["doctor", "--json"], env)
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(out)["status"], "ok")
             code, out = _run(
-                ["secrets", "unset", "OPENAI_API_KEY", "--scope", "workspace", "--workspace", "a"],
+                ["secrets", "unset", "OPENAI_API_KEY", "--scope", "workspace", "--workspace", ws_id],
                 env,
             )
             self.assertEqual(code, 0)
@@ -158,7 +194,7 @@ class TestCli(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             env = {"AGENTS_HOST_DIR": tmp}
-            _run(["create", "a"], env)
+            ws_id = self._create_minted(env)
             host_p = Path(tmp)
             old_arch = host_p / "archive" / "old-stamp"
             old_unclass = host_p / "archive" / "unclassified" / "old-junk.txt"
@@ -190,7 +226,7 @@ class TestCli(unittest.TestCase):
             self.assertFalse(old_arch.exists())
             self.assertFalse(old_unclass.exists())
             self.assertTrue(fresh_conf.exists())
-            self.assertTrue((host_p / "workspaces" / "a" / "workspace.json").is_file())
+            self.assertTrue((host_p / "workspaces" / ws_id / "workspace.json").is_file())
 
 
 if __name__ == "__main__":
