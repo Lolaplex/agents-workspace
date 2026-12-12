@@ -180,3 +180,63 @@ def test_malformed_manifest_falls_back_to_sources(tmp_path):
     effective = effective_file_entry(root, "HARD.md")
     assert effective is not None
     assert effective.origin == "source"
+
+
+def _mklink_junction(link: Path, target: Path) -> None:
+    """Windows directory junction without admin rights; skip elsewhere."""
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        try:
+            link.symlink_to(target, target_is_directory=True)
+            return
+        except OSError:
+            import pytest
+
+            pytest.skip("cannot create directory link on this host")
+    rc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True)
+    if rc.returncode != 0:
+        import pytest
+
+        pytest.skip(f"mklink /J unavailable: {rc.stdout!r} {rc.stderr!r}")
+
+
+def test_junctioned_dirs_never_enter_the_overlay_union(tmp_path):
+    """klanker#312: a directory junction inside a file domain must not
+    leak out-of-tree content into effective_entries — os.walk descends
+    into junctions because they are reparse points, not symlinks."""
+    from agents_workspace.fileoverlay import is_link_or_reparse
+
+    root = tmp_path / "rules"
+    root.mkdir()
+    _write(root / "LOCAL.md", "local", ms=1000)
+    outside = tmp_path / "outside"
+    _write(outside / "SECRET.md", "secret-out-of-tree", ms=1000)
+    link = root / "linked"
+    _mklink_junction(link, outside)
+    assert is_link_or_reparse(link)
+
+    entries = effective_entries(root)
+    rels = sorted(entries)
+    assert "LOCAL.md" in rels
+    assert not any("SECRET" in rel for rel in rels)
+    assert not any(rel.startswith("linked") for rel in rels)
+
+
+def test_junctioned_leaf_file_never_enters_the_overlay_union(tmp_path):
+    root = tmp_path / "rules"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    target = _write(outside / "TARGET.md", "target-out-of-tree", ms=1000)
+    link = root / "LINKED.md"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        import pytest
+
+        pytest.skip("file symlink unavailable on this host")
+    entries = effective_entries(root)
+    assert "LINKED.md" not in sorted(entries)

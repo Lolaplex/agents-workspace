@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `fileoverlay` no longer follows junctions/reparse points (klanker#312): `_iter_source_files` prunes reparse directories from the `os.walk` descent and skips reparse leaves — previously a Windows directory junction (`mklink /J`, needs no admin rights) planted inside a file domain was invisible to the `is_symlink()` leaf check while `os.walk` descended into it, leaking out-of-tree file content into the overlay union read surface (`effective_entries`/`effective_file` and every consumer above them).
+
 ### Changed
 - **Collision-resistant fresh workspaces**: fresh hosts now bootstrap a unique `ws_<12hex>` entry workspace labeled `Default` and persist it as `agents.json["default_workspace"]`, so independently initialized devices no longer collide on a literal `default` workspace when paired. Existing workspaces — including legacy `default` workspaces — resolve unchanged, and explicit `Host.create("default")` / `AGENTS_WORKSPACE=default` requests still create or open `default`.
 - **Fail-closed sync policy (#44)**: `sync_policy` defaults to `"local"` on `Host.create`/`Workspace.init`/missing meta (invalid values warn and fail closed to `"local"`). `sync_hosts == ()` is now CLOSED — the open-herd wildcard is gone; only explicit hub device ids pass `ws.allows_device(device_id)` (`ws.is_syncable()` for the policy check). Malformed `sync_hosts`/`sync_policy`/`default_host`/`repos`/`execution` in `workspace.json` never crash `host.workspace()` — they fail closed and set `ws.policy_error`. Writes enforce the invariant `local` + non-empty `sync_hosts` -> `ValueError` (`Host.create`, `update_workspace`, `init`). `Host.create()` now accepts `sync_policy`/`sync_hosts`/`default_host`/`repos`/`execution`; `Workspace.init()`, `_ad_hoc_open()` and `to_dict()` preserve all five fields.
