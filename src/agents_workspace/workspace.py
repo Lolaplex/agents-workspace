@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -239,7 +240,10 @@ _ENV_KEYS = frozenset(
     )
 )
 
-_ID_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+# One canonical id grammar for workspace/user/persona/task ids across the
+# suite (board #263): alnum start, then alnum/_/-, no dots, max 64 chars.
+# agents-relay delegates here instead of keeping its own divergent rule.
+_ID_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _ORIGIN_HOST_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
 _ARCHIVE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,160}$")
 _ARCHIVE_STAMP_RE = re.compile(
@@ -247,6 +251,8 @@ _ARCHIVE_STAMP_RE = re.compile(
 )
 # HLC-safe sync node id (agents-store _NODE_RE forbids ":" in node ids).
 _NODE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+_log = logging.getLogger(__name__)
 
 # Sentinel for "argument not passed" in update helpers (None means clear).
 _UNSET: Any = object()
@@ -1402,15 +1408,27 @@ class Host:
     # --- workspaces ----------------------------------------------------
 
     def workspace(self, ws_id: str, *, env: Mapping[str, str] | None = None) -> "Workspace":
-        """The workspace ``<host>/workspaces/<id>``; never reads domain overrides."""
+        """The workspace ``<host>/workspaces/<id>``; never reads domain overrides.
+
+        The directory name is the canonical id. A diverging embedded
+        ``workspace.json["id"]`` (the two-id fault line) is logged and
+        never silently wins (board #263)."""
         ws_id = _valid_id(ws_id)
         root = self._workspaces_dir(env) / ws_id
         meta = _read_meta(root)
+        embedded = str(meta.get("id") or "").strip()
+        if embedded and embedded != ws_id:
+            _log.warning(
+                "workspace id divergence: directory %r holds workspace.json "
+                "id %r; the directory name is canonical",
+                ws_id,
+                embedded,
+            )
         return Workspace(
             host=self,
             dir=root,
             workdir=root / "work",
-            id=str(meta.get("id") or ws_id),
+            id=ws_id,
             label=str(meta.get("label") or ""),
             default_persona=str(meta.get("default_persona") or "default"),
             parent_workspace=str(meta.get("parent_workspace") or ""),
@@ -2543,7 +2561,7 @@ class Workspace:
                 pass
         meta.update(
             {
-                "id": self.id or self.dir.name or f"ws_{secrets.token_hex(8)}",
+                "id": self.id or self.dir.name or new_workspace_id(),
                 "label": label or self.label or self.dir.name,
                 "created_at": meta.get("created_at")
                 or datetime.now(timezone.utc).isoformat(),

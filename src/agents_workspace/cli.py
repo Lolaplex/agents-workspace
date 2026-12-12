@@ -63,8 +63,18 @@ def cmd_path(args: argparse.Namespace) -> int:
 
 
 def cmd_create(args: argparse.Namespace) -> int:
+    # Universal minting (board #263): the positional is the LABEL, never
+    # the id — the server-side Host always mints a collision-free ws_<hex>.
+    name = (args.name or "").strip()
+    flag = (args.label or "").strip()
+    if name and flag and name != flag:
+        print(
+            "label given twice: positional and --label disagree",
+            file=sys.stderr,
+        )
+        return 2
     ws = Host.from_env().create(
-        args.id, label=args.label, persona=args.persona or "default"
+        "", label=flag or name, persona=args.persona or "default"
     )
     _print(ws.to_dict())
     return 0
@@ -138,7 +148,7 @@ def cmd_env(args: argparse.Namespace) -> int:
 
 def cmd_init(args: argparse.Namespace) -> int:
     warnings.warn(
-        "agents-workspace init is deprecated; use 'create <id>' "
+        "agents-workspace init is deprecated; use 'create <label>' "
         "(alias removed after one release)",
         DeprecationWarning,
     )
@@ -150,7 +160,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         except ValueError:
             print(
                 f"init --root must be inside {host.workspaces_dir}; "
-                "use 'create <id>' instead",
+                "use 'create <label>' instead",
                 file=sys.stderr,
             )
             return 2
@@ -416,9 +426,16 @@ def build_parser() -> argparse.ArgumentParser:
     path.add_argument("domain", choices=sorted(ALL_DOMAINS))
     path.set_defaults(func=cmd_path)
 
-    create = sub.add_parser("create", help="Create <host>/workspaces/<id> plus its first persona.")
-    create.add_argument("id")
-    create.add_argument("--label", default="")
+    create = sub.add_parser(
+        "create",
+        help="Create a workspace with a minted unique id plus its first persona.",
+    )
+    create.add_argument(
+        "name", nargs="?", default="",
+        help="Workspace label (free-form; the id is always minted, never chosen)",
+    )
+    create.add_argument("--label", default="",
+                        help="Display label (same as the positional name)")
     create.add_argument("--persona", default="")
     create.set_defaults(func=cmd_create)
 

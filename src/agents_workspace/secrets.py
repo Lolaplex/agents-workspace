@@ -716,6 +716,15 @@ def _audit_ws_meta(issues: list[dict[str, str]], ws: Workspace) -> None:
     if meta_path.is_file():
         meta = _json_dict(meta_path)
         flagged = False
+        embedded_id = str(meta.get("id") or "").strip()
+        if embedded_id and embedded_id != ws.dir.name:
+            _add_issue(
+                issues,
+                "medium",
+                meta_path,
+                f"workspace.json id {embedded_id!r} diverges from directory "
+                f"name {ws.dir.name!r}; the directory name is canonical",
+            )
         raw_policy = meta.get("sync_policy")
         if raw_policy is not None and (
             not isinstance(raw_policy, str)

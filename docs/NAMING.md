@@ -107,7 +107,7 @@ Status: agreed with Felix on 10 Nov 2026 unless marked *(proposal, awaiting Feli
 | `klanker routine add/say --workspace <id/label/path>` | `--workspace <id>` | C24 |
 | `klanker shell` (no workspace) | `--workspace <id>` | C24 |
 | `python -m runner.loop` (no workspace) | `--workspace <id>`; `--persona <id>` from `<ws>/personas` (P2) | C23, C200 |
-| `agents-workspace init --root --label --persona` | `create <id> [--label] [--persona]`, `list`, `show`, `env`, `migrate` | C13, C80 |
+| `agents-workspace init --root --label --persona` | `create [<label>] [--persona]`, `list`, `show`, `env`, `migrate` | C13, C80 |
 | `/v1/turn`, `/v1/alert`, `/v1/chat/stream` `workspace` = path/label | id only; new `workdir` field | C22 |
 | `POST/GET /v1/workspaces` | + personas/sessions routes (P2) | C202 |
 | `legacy_root()` | `host_dir()` / `Host` | C10 |
