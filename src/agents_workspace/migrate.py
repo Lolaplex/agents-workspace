@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, List, Optional
 
+from .fileoverlay import is_projection_part
 from .workspace import DIR_DOMAINS, INFRA_SECRET_KEYS, Host, Workspace, _read_meta, default_host_dir
 
 # Legacy entries that belong to a workspace's data tree.
@@ -616,6 +617,24 @@ def _user_split_target_dir(host: Host, user_id: str) -> Path:
     return host.users_dir / uid
 
 
+def _user_split_dir_moves(src: Path, dst: Path) -> list[Move]:
+    """Leaf moves for one migrated domain, excluding generated overlays.
+
+    ``<domain>/projection`` is derived store state, not user-authored data.
+    Moving it would both leak stale generated copies into the user plane and
+    make rollback/merge treat cache material as source truth. Leaf moves keep
+    the visible tree shape while empty dirs remain lazily created.
+    """
+    moves: list[Move] = []
+    for path in sorted(src.rglob("*")):
+        rel = path.relative_to(src)
+        if rel.parts and is_projection_part(rel.parts[0]):
+            continue
+        if path.is_symlink() or path.is_file():
+            moves.append(Move(path, dst / rel, "user"))
+    return moves
+
+
 def plan_user_split(
     host: Host, *, ws_id: str = "", user_id: str = ""
 ) -> list[Move]:
@@ -641,7 +660,7 @@ def plan_user_split(
     for name in _USER_SPLIT_WS_DIRS:
         src = ws.dir / name
         if src.is_dir():
-            moves.append(Move(src, target / name, "user"))
+            moves.extend(_user_split_dir_moves(src, target / name))
     for name in _USER_SPLIT_WS_FILES:
         src = ws.dir / name
         if src.is_file():

@@ -663,8 +663,12 @@ class TestUserSplitMigration(UserPlaneTestCase):
         (ws.memory / ".index").mkdir()
         (ws.rules).mkdir(parents=True, exist_ok=True)
         (ws.rules / "r.md").write_text("rule", encoding="utf-8")
+        (ws.rules / "projection").mkdir()
+        (ws.rules / "projection" / "generated.md").write_text("generated", encoding="utf-8")
         (ws.skills).mkdir(parents=True, exist_ok=True)
         (ws.skills / "s.md").write_text("skill", encoding="utf-8")
+        (ws.skills / "projection").mkdir()
+        (ws.skills / "projection" / "generated.md").write_text("generated", encoding="utf-8")
         (ws.dir / "calendar.json").write_text("{}", encoding="utf-8")
         (ws.traces).mkdir(parents=True, exist_ok=True)
         (ws.traces / "t.jsonl").write_text("{}", encoding="utf-8")
@@ -704,6 +708,12 @@ class TestUserSplitMigration(UserPlaneTestCase):
         self.assertTrue((ws.dir / "store.db").is_file())
         self.assertTrue((ws.memory / "projection" / "p.md").is_file())
         self.assertTrue((ws.memory / ".index").is_dir())
+        # Generated rules/skills overlays are derived cache state, never
+        # user-authored data moved into the private plane.
+        self.assertTrue((ws.rules / "projection" / "generated.md").is_file())
+        self.assertTrue((ws.skills / "projection" / "generated.md").is_file())
+        self.assertFalse((udir / "rules" / "projection").exists())
+        self.assertFalse((udir / "skills" / "projection").exists())
         # moved entries are gone from the workspace
         self.assertFalse((ws.memory / "USER.md").exists())
         self.assertFalse((ws.dir / "calendar.json").exists())
