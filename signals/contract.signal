@@ -1,0 +1,6 @@
+name: contract
+kind: inferred
+shape: categorical
+face: in
+membrane: false
+note: wire-contract semantics — grammars, status codes and shapes are suite-wide contracts; divergent local copies are split-brain seeds
