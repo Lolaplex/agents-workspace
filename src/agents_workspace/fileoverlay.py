@@ -39,6 +39,29 @@ PROJECTION_DIRNAME = "projection"
 PROJECTION_MANIFEST = "index.json"
 PROJECTION_VERSION = 1
 
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def is_link_or_reparse(path) -> bool:
+    """True for symlinks/junctions/reparse points without following them.
+
+    Windows directory junctions are reparse points, NOT symlinks:
+    ``Path.is_symlink()`` returns False for them, yet ``os.walk`` descends
+    into them — so a junction planted inside a file domain would leak
+    out-of-tree content into the overlay union (klanker#312).  Mirrors
+    klanker's linkguard; kept self-contained because agents-workspace is
+    the suite's bottom layer."""
+    import stat as _stat
+
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if _stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
 
 @dataclass(frozen=True)
 class EffectiveFile:
@@ -164,7 +187,7 @@ def _iter_source_files(root: Path) -> Iterator[tuple[str, Path]]:
     """Source files below ``root``, excluding only the reserved overlay root."""
 
     root = Path(root)
-    if not root.is_dir():
+    if not root.is_dir() or is_link_or_reparse(root):
         return
     for dirpath, dirnames, filenames in os.walk(root):
         base = Path(dirpath)
@@ -180,11 +203,16 @@ def _iter_source_files(root: Path) -> Iterator[tuple[str, Path]]:
             # nested skill or rules folder may legitimately use that name.
             if not rel_dir and is_projection_part(name):
                 continue
+            # os.walk descends into Windows junctions (reparse points,
+            # not symlinks): prune them or out-of-tree content enters the
+            # overlay union read surface (klanker#312).
+            if is_link_or_reparse(base / name):
+                continue
             kept.append(name)
         dirnames[:] = kept
         for filename in filenames:
             path = base / filename
-            if path.is_symlink():
+            if is_link_or_reparse(path):
                 continue
             try:
                 rel = path.relative_to(root).as_posix()
