@@ -10,12 +10,13 @@
   selected by id (`AGENTS_WORKSPACE`), never by a process-global root.
 - **User plane**: `<host>/users/<uid>/` is the orthogonal per-human layer
   (memory, rules, skills, persona-templates, calendar, `user.json`) —
-  see `docs/USER_LAYER.md`. `AGENTS_USER`/`AGENTS_USER_DIR` are exported
-  by `Workspace.env()` only for solo, non-container roles; shared or
-  multi-member workspaces and containers never receive them (zero
-  exceptions), and `denied_paths` blocks user stores accordingly.
-  `sync_policy` is `local`/`synced` only — a user store can never be
-  `shared`.
+  see `docs/USER_LAYER.md`. Containers never receive
+  `AGENTS_USER`/`AGENTS_USER_DIR`. Solo non-container roles keep the
+  host-owner default; shared or multi-member workspaces have no ambient
+  owner fallback but may export an explicitly resolved actor plane whose
+  uid physically exists on the executing host. `denied_paths` isolates
+  every non-active user store accordingly. `sync_policy` is
+  `local`/`synced` only — a user store can never be `shared`.
 - **Pure Python standard library.** Stdlib first, zero heavy
   dependencies. No daemons, no network, optional lazy keyring.
 - **Precedence**: explicit env, then workspace default, then global
@@ -41,9 +42,11 @@
     log)
   - `claude`: `~/.claude` (home dir, not inside `<ws>`)
 - **File domains**: `config` -> `<ws>/config.json`, `members` ->
-  `<ws>/members.json` (member rows may carry active/revoked
-  `known_as` provider bindings; `subject`, `username`,
-  `display_name`, and `server_nick` are distinct claims), `sync_config` ->
+  `<ws>/members.json` (member rows may carry an optional first-class
+  `user_id` user-plane binding plus active/revoked `known_as` provider
+  bindings; member principal and user-plane identity are distinct, and
+  `subject`, `username`, `display_name`, and `server_nick` are distinct
+  claims), `sync_config` ->
   `<ws>/sync_config.json`,
   `mcp` -> `<ws>/mcp.json`, `calendar` -> `<ws>/calendar.json`,
   `workspace` -> `<ws>/workspace.json`, `store` -> `<ws>/store.db`

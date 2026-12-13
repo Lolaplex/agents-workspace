@@ -2638,8 +2638,8 @@ class Workspace:
     def is_shared(self) -> bool:
         """True when this workspace is multi-party: either explicitly
         ``sync_policy == "shared"`` or more than one member is registered.
-        Shared workspaces are a zero-exception privacy boundary for the
-        user plane.
+        Shared workspaces have no ambient owner plane; only an explicitly
+        resolved actor plane may be exported by ``env(user=...)``.
 
         Fail closed: a corrupt, unreadable, or malformed ``members.json``
         can conceal member rows, so it counts as shared (maximum privacy).
@@ -2814,20 +2814,23 @@ class Workspace:
         for legacy in ("AGENTS_BROWSER_PROFILE", "AGENTS_BROWSER_SESSION"):
             if raw_base.get(legacy):
                 out[legacy] = raw_base[legacy]
-        # User-plane export — zero-exception privacy gate: containers and
-        # shared/multi-member workspaces NEVER receive the user identity,
-        # even when a caller passed one explicitly or inherited it in base.
-        if role != "container" and not self.is_shared():
+        # User-plane export: containers never receive a user identity.  In
+        # solo workspaces the host owner remains the legacy default; in
+        # shared/multi-member workspaces there is no ambient owner fallback,
+        # but an explicitly resolved actor plane may be exported.  Callers
+        # must prove that actor at their authenticated edge before passing
+        # ``user`` — this resolver only enforces that the plane exists here.
+        if role != "container":
             active: User | None = None
             if isinstance(user, User):
-                active = user
+                active = self.host.resolve_user(user.id, create=False)
             elif isinstance(user, str) and user.strip():
                 active = self.host.resolve_user(user, create=False)
-            else:
+            elif not self.is_shared():
                 uid = self.host.owner_user_id(create=False)
                 if uid and self.host.user_exists(uid):
                     active = self.host.user(uid)
-            if active is not None:
+            if active is not None and self.host.user_exists(active.id):
                 out[ENV_USER] = active.id
                 out[ENV_USER_DIR] = str(active.dir)
         return out
@@ -2892,21 +2895,23 @@ def denied_paths(ws: Workspace, env: Mapping[str, str] | None = None) -> list[Pa
         ws.workspace_file,
         ws.store_db,
     ]
-    if ws.is_shared():
-        # Zero-exception privacy boundary: in a shared or multi-member
-        # workspace every user store is unreachable, no matter who asks.
+    shared = ws.is_shared()
+    active_uid = _clean(env_map or {}, ENV_USER)
+    if not active_uid and not shared:
+        try:
+            active_uid = host.owner_user_id(create=False, env=env_map)
+        except Exception:  # noqa: BLE001 - no config is no active user
+            active_uid = ""
+    if shared and not active_uid:
+        # Ambient shared-room execution has no user-plane identity at all.
         out.append(host.users_dir)
     else:
-        active_uid = _clean(env_map or {}, ENV_USER)
-        if not active_uid:
-            try:
-                active_uid = host.owner_user_id(create=False, env=env_map)
-            except Exception:  # noqa: BLE001 - no config is no active user
-                active_uid = ""
         if host.users_dir.is_dir():
             for child in sorted(host.users_dir.iterdir()):
                 if child.is_dir() and child.name != active_uid:
-                    # Isolate other users' planes on multi-user hosts.
+                    # Isolate every non-active user's plane on multi-user
+                    # hosts.  In a shared room the active uid is the explicit
+                    # actor plane; all other member planes stay unreachable.
                     out.append(child)
         if active_uid and host.user_exists(active_uid):
             # Never let shell tools corrupt the user SQLite DB (same
