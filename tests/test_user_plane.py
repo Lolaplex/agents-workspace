@@ -276,15 +276,32 @@ class TestPrivacyGate(UserPlaneTestCase):
         self.assertNotIn(ENV_USER, env)
         self.assertNotIn(ENV_USER_DIR, env)
 
-    def test_shared_policy_strips_user(self):
+    def test_shared_policy_exports_only_explicit_user(self):
         host, ws, uid = self.make_solo()
         ws = host.update_workspace(ws.id, sync_policy="shared")
         env = ws.env({}, role="turn", user=host.user(uid))
+        self.assertEqual(env.get(ENV_USER), uid)
+        self.assertEqual(env.get(ENV_USER_DIR), str(host.users_dir / uid))
+        env = ws.env({}, role="turn")
         self.assertNotIn(ENV_USER, env)
         self.assertNotIn(ENV_USER_DIR, env)
         base = {ENV_USER: uid, ENV_USER_DIR: "/tmp/x"}
         env = ws.env(base, role="turn")
         self.assertNotIn(ENV_USER, env)
+
+    def test_shared_policy_denied_paths_permit_only_active_actor_plane(self):
+        host, ws, uid = self.make_solo()
+        other = "u_eeeeffff0002"
+        host.user(other).init()
+        ws = host.update_workspace(ws.id, sync_policy="shared")
+        active = {ENV_USER: uid}
+        dp = denied_paths(ws, env=active)
+        self.assertIn(host.users_dir / other, dp)
+        self.assertIn(host.users_dir / uid / "store.db", dp)
+        self.assertNotIn(host.users_dir, dp)
+        self.assertNotIn(host.users_dir / uid, dp)
+        ambient = denied_paths(ws, env={})
+        self.assertIn(host.users_dir, ambient)
 
     def test_multi_member_is_shared_and_strips(self):
         host, ws, uid = self.make_solo()
@@ -320,10 +337,11 @@ class TestPrivacyGate(UserPlaneTestCase):
 
     def assert_corrupt_members_fails_closed(self, host, ws, uid):
         self.assertTrue(ws.is_shared())
-        # even an explicit caller-passed user never crosses the gate
+        # an explicit caller-passed user is an already-proven actor plane;
+        # corruption still strips every ambient/inherited user identity
         env = ws.env({}, role="turn", user=host.user(uid))
-        self.assertNotIn(ENV_USER, env)
-        self.assertNotIn(ENV_USER_DIR, env)
+        self.assertEqual(env.get(ENV_USER), uid)
+        self.assertEqual(env.get(ENV_USER_DIR), str(host.users_dir / uid))
         base = {ENV_USER: uid, ENV_USER_DIR: str(host.users_dir / uid)}
         env = ws.env(base, role="turn")
         self.assertNotIn(ENV_USER, env)

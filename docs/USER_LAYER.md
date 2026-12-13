@@ -37,25 +37,32 @@ owner id instead of minting a new one.
 ids to `<host>/users/<uid>`, and `users.json` aliases to their user key.
 Unknown references fail closed (`ValueError`).
 
-## The zero-exception privacy boundary
+## The user-plane privacy boundary
 
-`AGENTS_USER` / `AGENTS_USER_DIR` are exported by `Workspace.env()` **only**
-for solo workspaces and non-container roles. There are no exceptions:
+`AGENTS_USER` / `AGENTS_USER_DIR` name at most one explicitly active user
+plane. They are never inherited as ambient authority:
 
 - **Containers** never receive them (`runtime._SAFE_AGENTS_ENV` does not
   list them either — containers never inherit host user paths).
+- **Solo workspaces** keep the legacy host-owner default for
+  non-container roles.
 - **Shared workspaces** (`sync_policy = "shared"` **or** more than one
-  member in `members.json`) never receive them — not even when a caller
-  passes `user=` explicitly or inherits the vars in `base`.
+  member in `members.json`) have no owner fallback. A caller may export
+  only an explicitly resolved actor plane via `user=` when that uid is
+  initialized on the executing host; values inherited in `base` are still
+  stripped and never become authority by themselves.
 - The member count is fail-closed: a corrupt, unreadable, or malformed
   `members.json` can conceal member rows, so `is_shared()` treats it as
-  **shared** (maximum privacy). Only a *missing* file is a legitimately
-  empty registry. Privacy gates count via `read_members_strict()`;
-  `read_members()` stays the tolerant best-effort listing for display
-  and read-only lookups, and is useless for counting by design.
-- `denied_paths(ws)` blocks **all** of `<host>/users/` in shared
-  workspaces; in solo workspaces it isolates other users' dirs and the
-  active user's `store.db` (same contract as `ws/store.db`).
+  **shared** (no ambient owner plane). Only a *missing* file is a
+  legitimately empty registry. Privacy gates count via
+  `read_members_strict()`; `read_members()` stays the tolerant best-effort
+  listing for display and read-only lookups, and is useless for counting
+  by design.
+- `denied_paths(ws)` blocks **all** of `<host>/users/` for ambient shared
+  execution. With an active explicit actor uid it isolates every *other*
+  user's dir while permitting the actor plane itself; the active user's
+  `store.db` remains denied (same contract as `ws/store.db`). Solo
+  workspaces use the same other-user isolation plus owner defaulting.
 
 ## Typed speaker-profile cards
 

@@ -2,7 +2,10 @@
 
 ``<host>/users.json`` (agents-keys) binds aliases and DIDs to user ids;
 ``<ws>/members.json`` is the per-workspace authz list the relay checks.
-Sync only merges it — membership is authored here.
+Rows may additionally carry a first-class ``user_id`` binding to the
+orthogonal ``<host>/users/<uid>`` plane; member principal and user-plane
+identity are deliberately separate keys. Sync only merges the registry —
+membership is authored here.
 """
 from __future__ import annotations
 
@@ -21,6 +24,11 @@ __all__ = [
     "MembersCorruptError",
     "write_members",
     "member_role",
+    "validate_member_user_id",
+    "member_user_id",
+    "find_member",
+    "resolve_member_user_id",
+    "set_member_user_id",
     "add_member",
     "remove_member",
     "migrate_members",
@@ -200,12 +208,48 @@ def can_manage_room(role: str) -> bool:
     return str(role or "").strip().lower() in _ADMIN_ROLES
 
 
+def validate_member_user_id(raw: Any) -> str:
+    """Validate the optional first-class user-plane id bound to a member.
+
+    Member ids are workspace-local principals (often device ids); ``user_id``
+    is the orthogonal ``<host>/users/<uid>`` plane identity.  The field is
+    optional for backwards compatibility, but when present it must use the
+    canonical id grammar exactly — a malformed binding is never a weak or
+    approximate identity match.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("member user_id must be a string")
+    try:
+        return _valid_id(raw.strip())
+    except ValueError:
+        raise ValueError(f"invalid member user_id: {raw!r}") from None
+
+
+def member_user_id(row: dict[str, Any]) -> str:
+    """Canonical user-plane uid bound to one member row, or ``""``.
+
+    This reader is fail-closed: wrong types and malformed ids resolve to no
+    binding rather than throwing identity-shaped data at callers.
+    """
+    if not isinstance(row, dict):
+        return ""
+    raw = row.get("user_id")
+    if raw in (None, ""):
+        return ""
+    try:
+        return validate_member_user_id(raw)
+    except ValueError:
+        return ""
+
+
 def _check(row: dict[str, Any]) -> dict[str, Any]:
     uid = _member_id(str(row.get("id") or ""))
     role = str(row.get("role") or "").strip()
     if not role:
         raise ValueError(f"member {uid} has no role")
     out = {"id": uid, "role": role}
+    if row.get("user_id") not in (None, ""):
+        out["user_id"] = validate_member_user_id(row.get("user_id"))
     did = str(row.get("did") or "").strip()
     if did:
         out["did"] = did
@@ -285,6 +329,13 @@ def read_members_strict(ws: Workspace) -> list[dict[str, Any]]:
             raise MembersCorruptError(
                 f"members registry row {index} is not a member object"
             )
+        if row.get("user_id") not in (None, ""):
+            try:
+                validate_member_user_id(row.get("user_id"))
+            except ValueError as exc:
+                raise MembersCorruptError(
+                    f"members registry row {index} has malformed user_id"
+                ) from exc
     return list(rows)
 
 
@@ -328,6 +379,58 @@ def member_role(ws: Workspace, user_id: str) -> str:
         if m.get("id") == user_id:
             return str(m.get("role") or "")
     return ""
+
+
+def find_member(ws: Workspace, member_id: str) -> dict[str, Any] | None:
+    """Exactly one member row for ``member_id``, else ``None``.
+
+    Duplicate ids are ambiguous legacy/corrupt state and fail closed; they
+    never resolve as a first match.  Reads are strict because identity
+    resolution must not silently drop rows concealed by registry corruption.
+    """
+    wanted = str(member_id or "").strip()
+    if not wanted:
+        return None
+    try:
+        rows = read_members_strict(ws)
+    except (MembersCorruptError, OSError):
+        return None
+    matches = [m for m in rows if str(m.get("id") or "") == wanted]
+    return dict(matches[0]) if len(matches) == 1 else None
+
+
+def resolve_member_user_id(ws: Workspace, member_id: str) -> str:
+    """Resolve member principal -> user-plane uid, never owner-fallback.
+
+    Missing members, unbound rows, malformed bindings, duplicate rows, and a
+    corrupt registry all mean no actor plane (``""``).  This deliberately
+    does not test whether that uid is initialized on the executing host;
+    locality is an execution concern, while this function is the identity
+    binding lookup.
+    """
+    row = find_member(ws, member_id)
+    return member_user_id(row or {})
+
+
+def set_member_user_id(
+    ws: Workspace, member_id: str, user_id: str | None
+) -> dict[str, Any]:
+    """Bind or clear (``None``/``""``) the user-plane uid of one member."""
+    uid = _member_id(member_id)
+    plane_uid = validate_member_user_id(user_id) if user_id not in (None, "") else ""
+    rows = read_members_strict(ws)
+    for index, member in enumerate(rows):
+        if str(member.get("id") or "") != uid:
+            continue
+        updated = dict(member)
+        if plane_uid:
+            updated["user_id"] = plane_uid
+        else:
+            updated.pop("user_id", None)
+        rows[index] = updated
+        write_members(ws, rows)
+        return dict(rows[index])
+    raise KeyError(f"unknown workspace member: {uid}")
 
 
 def _binding_active(binding: dict[str, Any]) -> bool:
@@ -470,9 +573,19 @@ def set_member_profile(
 
 
 def add_member(
-    ws: Workspace, user_id: str, *, role: str = "member", did: str = ""
+    ws: Workspace,
+    user_id: str,
+    *,
+    role: str = "member",
+    did: str = "",
+    user_plane_id: str = "",
 ) -> dict[str, Any]:
-    """Upsert one member; role/did changes preserve existing provider bindings.
+    """Upsert one member; role/did changes preserve existing bindings.
+
+    ``user_id`` here is the historical member-principal argument.  The
+    optional user-plane binding is named ``user_plane_id`` at this API edge
+    so callers cannot accidentally conflate the two identities; it persists
+    as the first-class members.json ``user_id`` field.
 
     Reads strict: rewriting the registry from a tolerant read of a corrupt
     file would silently destroy the member rows corruption concealed —
@@ -490,6 +603,7 @@ def add_member(
         {
             "id": user_id,
             "role": role,
+            "user_id": user_plane_id or str(existing.get("user_id") or ""),
             "did": did or str(existing.get("did") or ""),
             "known_as": existing.get("known_as") or [],
             "profile": existing.get("profile") or {},
@@ -546,6 +660,7 @@ def migrate_members(
                 {
                     "id": uid,
                     "role": role,
+                    "user_id": uid,
                     "did": str((rec or {}).get("did") or ""),
                 }
             )

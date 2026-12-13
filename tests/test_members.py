@@ -10,8 +10,13 @@ from agents_workspace.members import (
     can_approve,
     can_manage_room,
     did_web_known_as_envelope,
+    find_member,
     find_member_by_known_as,
     member_role,
+    member_user_id,
+    resolve_member_user_id,
+    set_member_user_id,
+    validate_member_user_id,
     migrate_members,
     read_members,
     read_members_strict,
@@ -45,6 +50,52 @@ class Members(unittest.TestCase):
         self.assertEqual(rows[0]["did"], "did:key:z1")
         self.assertNotIn("did", rows[1])
         self.assertTrue(self.ws.members.is_file())
+
+    def test_user_plane_binding_roundtrip(self):
+        write_members(self.ws, [
+            {"id": "dev-cypoe", "role": "member", "user_id": "u_cypoe"},
+            {"id": "dev-owner", "role": "owner"},
+        ])
+        rows = read_members(self.ws)
+        self.assertEqual(rows[0]["user_id"], "u_cypoe")
+        self.assertNotIn("user_id", rows[1])
+        self.assertEqual(member_user_id(rows[0]), "u_cypoe")
+        self.assertEqual(resolve_member_user_id(self.ws, "dev-cypoe"), "u_cypoe")
+        self.assertEqual(find_member(self.ws, "dev-cypoe")["user_id"], "u_cypoe")
+
+    def test_unbound_member_resolves_to_no_user_plane(self):
+        add_member(self.ws, "dev-guest", role="member")
+        self.assertEqual(resolve_member_user_id(self.ws, "dev-guest"), "")
+        self.assertEqual(resolve_member_user_id(self.ws, "dev-missing"), "")
+
+    def test_set_and_clear_user_plane_binding(self):
+        add_member(self.ws, "dev-guest", role="member")
+        row = set_member_user_id(self.ws, "dev-guest", "u_guest")
+        self.assertEqual(row["user_id"], "u_guest")
+        self.assertEqual(resolve_member_user_id(self.ws, "dev-guest"), "u_guest")
+        row = set_member_user_id(self.ws, "dev-guest", None)
+        self.assertNotIn("user_id", row)
+        self.assertEqual(resolve_member_user_id(self.ws, "dev-guest"), "")
+
+    def test_add_member_user_plane_binding_preserved_on_role_change(self):
+        add_member(self.ws, "dev-guest", role="member", user_plane_id="u_guest")
+        self.assertEqual(resolve_member_user_id(self.ws, "dev-guest"), "u_guest")
+        add_member(self.ws, "dev-guest", role="admin")
+        row = read_members(self.ws)[0]
+        self.assertEqual(row["role"], "admin")
+        self.assertEqual(row["user_id"], "u_guest")
+
+    def test_user_plane_binding_validation_fail_closed(self):
+        self.assertEqual(validate_member_user_id("u_guest"), "u_guest")
+        for bad in ("", "bad id", "../u", 42, None):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                validate_member_user_id(bad)
+        with self.assertRaises(ValueError):
+            write_members(self.ws, [
+                {"id": "dev-guest", "role": "member", "user_id": "bad id"},
+            ])
+        self.assertEqual(member_user_id({"user_id": "bad id"}), "")
+        self.assertEqual(member_user_id({"user_id": 42}), "")
 
     def test_ids_and_roles_validated(self):
         with self.assertRaises(ValueError):
@@ -314,6 +365,25 @@ class MembersStrict(unittest.TestCase):
         # tolerant best-effort contract unchanged: valid subset survives
         rows = read_members(self.ws)
         self.assertEqual([m["id"] for m in rows], ["u_felix"])
+
+    def test_malformed_user_plane_binding_is_corrupt_strict_and_unresolvable(self):
+        self._write_raw(json.dumps({"members": [
+            {"id": "dev-guest", "role": "member", "user_id": "bad id"},
+        ]}) + "\n")
+        with self.assertRaises(MembersCorruptError):
+            read_members_strict(self.ws)
+        # The tolerant row may remain visible for display, but identity
+        # resolution refuses malformed state rather than guessing.
+        self.assertEqual(read_members(self.ws)[0]["id"], "dev-guest")
+        self.assertEqual(resolve_member_user_id(self.ws, "dev-guest"), "")
+
+    def test_wrong_type_user_plane_binding_is_corrupt_strict(self):
+        self._write_raw(json.dumps({"members": [
+            {"id": "dev-guest", "role": "member", "user_id": 42},
+        ]}) + "\n")
+        with self.assertRaises(MembersCorruptError):
+            read_members_strict(self.ws)
+        self.assertEqual(resolve_member_user_id(self.ws, "dev-guest"), "")
 
     def test_id_less_row_is_corrupt(self):
         # a member row whose id was lost still evidences a member
