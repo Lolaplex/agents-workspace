@@ -1,5 +1,6 @@
 """agents-workspace: Host > Workspace > Persona > Session resolver."""
 
+from .redact import REDACTED, Redaction, Redactor, redact_secrets
 from .secrets import (
     ENV_KEYRING,
     ENV_SECRETS_ORDER,
@@ -94,7 +95,10 @@ __all__ = [
     "FILE_DOMAINS",
     "INFRA_SECRET_KEYS",
     "LLM_SECRET_KEYS",
+    "REDACTED",
     "REMOVED_ENV",
+    "Redaction",
+    "Redactor",
     "STORAGE_CLASSES",
     "USER_DIR_DOMAINS",
     "USER_FILE_DOMAINS",
@@ -120,6 +124,7 @@ __all__ = [
     "new_workspace_id",
     "read_serve_state",
     "read_workspace_config",
+    "redact_secrets",
     "resolve_relay_token",
     "resolve_secret",
     "secret_inventory",
