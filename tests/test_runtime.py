@@ -160,6 +160,8 @@ class TestDeleteStopsContainer(unittest.TestCase):
     def test_delete_stops_ws_container(self):
         with tempfile.TemporaryDirectory() as tmp:
             host = Host(dir=Path(tmp))
+            host.create("home")
+            host.set_home_workspace("home")
             ws = host.create("qa")
             calls = []
 

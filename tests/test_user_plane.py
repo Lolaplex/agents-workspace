@@ -427,12 +427,14 @@ class TestDeleteDefaultWorkspace(UserPlaneTestCase):
 
         data = host_config(host)
         data["default_workspace"] = "aaa"
+        data["home_workspace"] = "bbb"
         _atomic_json_write(host.agents_json, data)
         host.delete("aaa", env={})
         data = json.loads(host.agents_json.read_text())
         self.assertEqual(data["default_workspace"], "bbb")
+        self.assertEqual(data["home_workspace"], "bbb")
 
-    def test_delete_last_workspace_removes_key(self):
+    def test_delete_last_workspace_refused_as_home_and_key_kept(self):
         host = self.make_host()
         host.create("only", env={})
         from agents_workspace.workspace import host_config, _atomic_json_write
@@ -440,9 +442,13 @@ class TestDeleteDefaultWorkspace(UserPlaneTestCase):
         data = host_config(host)
         data["default_workspace"] = "only"
         _atomic_json_write(host.agents_json, data)
-        host.delete("only", hard=True, env={})
+        with self.assertRaisesRegex(
+            ValueError,
+            "^cannot delete home workspace; call set_home_workspace\\(\\) first$",
+        ):
+            host.delete("only", hard=True, env={})
         data = json.loads(host.agents_json.read_text())
-        self.assertNotIn("default_workspace", data)
+        self.assertEqual(data["default_workspace"], "only")
 
     def test_delete_other_workspace_keeps_default(self):
         host = self.make_host()
