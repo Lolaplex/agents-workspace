@@ -542,6 +542,56 @@ def _validate_repo_slug(slug) -> str:
     return clean
 
 
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_SCP_SSH_RE = re.compile(r"^([^/:@\s]+)@([A-Za-z0-9._-]+):(.+)$")
+
+
+def _validate_repo_url(raw_url) -> str:
+    """Validate portable repo URL: refuse embedded credentials and local paths (klanker#290)."""
+    if raw_url is None:
+        return ""
+    if not isinstance(raw_url, str):
+        raise ValueError(f"repo url must be a string, got {type(raw_url).__name__}")
+    url = raw_url.strip()
+    if not url:
+        return ""
+    if any(ch.isspace() for ch in url):
+        raise ValueError(f"repo url must not contain whitespace: {url!r}")
+    lower = url.lower()
+    # Local-path-shaped URLs never travel in portable workspace metadata
+    if (
+        lower.startswith(("file:", "/", "\\", "~/", "~\\", "./", ".\\", "../", "..\\"))
+        or _WIN_DRIVE_RE.match(url)
+    ):
+        raise ValueError(
+            f"repo url must be a remote git URL, not a local path: {url!r}")
+    # SCP-style SSH URL: git@host:org/repo.git (must not carry user:pass@)
+    if "://" not in url:
+        m = _SCP_SSH_RE.match(url)
+        if not m:
+            raise ValueError(
+                f"repo url must be a remote URL (https/ssh/git@host:path), got: {url!r}")
+        user = m.group(1)
+        if ":" in user:
+            raise ValueError("repo url must not embed credentials (user:pass@)")
+        return url
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("https", "http", "ssh", "git"):
+        raise ValueError(
+            f"unsupported repo url scheme {scheme!r} (allowed: https, http, ssh, git)")
+    if not parsed.hostname:
+        raise ValueError(f"repo url missing hostname: {url!r}")
+    if parsed.password is not None:
+        raise ValueError("repo url must not embed credentials (password/token)")
+    if parsed.username is not None and scheme in ("https", "http", "git"):
+        raise ValueError(
+            f"repo url must not embed credentials/userinfo on {scheme}:// URLs")
+    return url
+
+
 def _validate_repos(repos) -> tuple:
     """Strict write-side repos[]: {slug, url, checkout_mode} dicts.
 
@@ -571,9 +621,10 @@ def _validate_repos(repos) -> tuple:
         if mode not in ("shared", "worktree"):
             raise ValueError(
                 f"checkout_mode must be shared|worktree: {mode!r}")
+        url = _validate_repo_url(r.get("url"))
         out.append(
             {"slug": slug,
-             "url": str(r.get("url") or ""),
+             "url": url,
              "checkout_mode": mode})
     return tuple(out)
 

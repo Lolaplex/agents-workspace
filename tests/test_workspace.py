@@ -1326,6 +1326,46 @@ class TestWorkspaceSyncPolicy(unittest.TestCase):
             with self.assertRaises(ValueError):
                 host.update_workspace("a", execution={"failover": "chaos"})
 
+    def test_repo_url_rejects_credentials_and_local_paths(self):
+        """klanker#290: portable repo URLs must refuse embedded credentials and local paths."""
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a")
+            valid_urls = [
+                "",
+                "https://github.com/Lolaplex/klanker.git",
+                "http://git.internal.local/org/repo",
+                "ssh://git@github.com/Lolaplex/klanker.git",
+                "git@github.com:Lolaplex/klanker.git",
+                "git://github.com/Lolaplex/klanker.git",
+            ]
+            for idx, url in enumerate(valid_urls):
+                ws = host.update_workspace(
+                    "a", repos=[{"slug": f"ok-{idx}", "url": url}])
+                self.assertEqual(ws.repos[0]["url"], url)
+
+            bad_urls = [
+                "https://ghp_secret@github.com/Lolaplex/klanker.git",
+                "https://user:pass@github.com/Lolaplex/klanker.git",
+                "http://token@example.com/repo.git",
+                "ssh://git:secret@github.com/Lolaplex/klanker.git",
+                "git:secret@github.com:Lolaplex/klanker.git",
+                "file:///home/user/repo",
+                "/var/repos/klanker",
+                "~/Coding/klanker",
+                "./relative/repo",
+                "../sibling/repo",
+                r"C:\Users\felix\Coding\klanker",
+                r"\\server\share\repo",
+                "ftp://example.com/repo.git",
+                "https://github.com/Lolaplex/klanker.git extra",
+            ]
+            for url in bad_urls:
+                with self.subTest(url=url):
+                    with self.assertRaises(ValueError):
+                        host.update_workspace(
+                            "a", repos=[{"slug": "bad", "url": url}])
+
     def test_clear_fields_back_to_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
             host = Host.open(tmp)
