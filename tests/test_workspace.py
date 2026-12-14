@@ -464,16 +464,20 @@ class TestLifecycle(unittest.TestCase):
     def test_delete_archives_to_trash(self):
         with tempfile.TemporaryDirectory() as tmp:
             host = Host.open(tmp)
+            host.create("home")
+            host.set_home_workspace("home")
             host.create("a")
             out = host.delete("a")
             self.assertFalse((host.workspaces_dir / "a").exists())
             self.assertTrue((out / "workspace.json").is_file())
             self.assertEqual(out.parent.name, ".trash")
-            self.assertEqual(host.list_workspaces(), [])
+            self.assertEqual([ws.id for ws in host.list_workspaces()], ["home"])
 
     def test_delete_hard_removes(self):
         with tempfile.TemporaryDirectory() as tmp:
             host = Host.open(tmp)
+            host.create("home")
+            host.set_home_workspace("home")
             host.create("a")
             host.delete("a", hard=True)
             self.assertFalse((host.workspaces_dir / "a").exists())
@@ -482,9 +486,11 @@ class TestLifecycle(unittest.TestCase):
     def test_delete_refuses_selected(self):
         with tempfile.TemporaryDirectory() as tmp:
             host = Host.open(tmp)
+            host.create("home")
+            host.set_home_workspace("home")
             host.create("a")
             env = {"AGENTS_WORKSPACE": "a"}
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "cannot delete the selected workspace"):
                 host.delete("a", env=env)
 
     def test_delete_unknown(self):
@@ -1051,6 +1057,172 @@ class TestResolveEntryWorkspace(unittest.TestCase):
             )
             self.assertEqual(again.id, "default")
             self.assertEqual(len(host.list_workspaces()), 1)
+
+
+class TestDefaultPersonaMutation(unittest.TestCase):
+    def test_update_default_persona_persists_and_returns_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a", label="personal")
+            ws = host.update_workspace("a", default_persona="ops-lead_2")
+            self.assertEqual(ws.default_persona, "ops-lead_2")
+            self.assertEqual(ws.label, "personal")
+            self.assertEqual(host.workspace("a").default_persona, "ops-lead_2")
+            meta = json.loads(ws.workspace_file.read_text(encoding="utf-8"))
+            self.assertEqual(meta["default_persona"], "ops-lead_2")
+            self.assertEqual(meta["label"], "personal")
+
+    def test_empty_default_persona_means_default_like_create(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a", persona="chief")
+            ws = host.update_workspace("a", default_persona="  \t  ")
+            self.assertEqual(ws.default_persona, "default")
+            ws = host.update_workspace("a", default_persona="chief")
+            self.assertEqual(ws.default_persona, "chief")
+            ws = host.update_workspace("a", default_persona=None)
+            self.assertEqual(ws.default_persona, "default")
+            blank = host.create("blank", persona="  ")
+            self.assertEqual(blank.default_persona, "default")
+            self.assertTrue((blank.personas / "default" / "persona.json").is_file())
+
+    def test_update_default_persona_rejects_invalid_ids_without_rewrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            ws = host.create("a")
+            before = ws.workspace_file.read_bytes()
+            for bad in ("../x", "bad persona", "a/b", "x\\y", ".", ".."):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        host.update_workspace("a", default_persona=bad)
+            with self.assertRaises(ValueError):
+                host.update_workspace("a", default_persona=5)
+            self.assertEqual(ws.workspace_file.read_bytes(), before)
+            self.assertEqual(host.workspace("a").default_persona, "default")
+            for bad in ("bad persona", "../x"):
+                with self.subTest(create_bad=bad):
+                    with self.assertRaises(ValueError):
+                        host.create("created-bad", persona=bad)
+
+
+class TestHomeWorkspace(unittest.TestCase):
+    def test_empty_host_has_no_home_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(Host.open(tmp).home_workspace_id(), "")
+
+    def test_bootstrap_stamps_default_and_home_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            ws = host.resolve_entry_workspace({})
+            data = json.loads(host.agents_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["default_workspace"], ws.id)
+            self.assertEqual(data["home_workspace"], ws.id)
+            self.assertEqual(host.home_workspace_id(), ws.id)
+            self.assertTrue(ws.is_home)
+            self.assertTrue(ws.to_dict()["is_home"])
+            self.assertTrue(host.workspace(ws.id).is_home)
+
+    def test_legacy_default_workspace_key_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("alpha")
+            host.create("beta")
+            host.agents_json.write_text(
+                json.dumps({"default_workspace": "beta"}), encoding="utf-8"
+            )
+            self.assertEqual(host.home_workspace_id(), "beta")
+            self.assertTrue(host.workspace("beta").is_home)
+            self.assertFalse(host.workspace("alpha").is_home)
+
+    def test_legacy_literal_default_workspace_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("zzz")
+            host.create("default")
+            self.assertEqual(host.home_workspace_id(), "default")
+            self.assertTrue(host.workspace("default").is_home)
+            self.assertFalse(host.workspace("zzz").is_home)
+
+    def test_first_workspace_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("zzz")
+            host.create("alpha")
+            self.assertEqual(host.home_workspace_id(), "alpha")
+            self.assertTrue(host.workspace("alpha").is_home)
+            self.assertFalse(host.workspace("zzz").is_home)
+
+    def test_set_home_workspace_transfers_both_keys_and_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("alpha")
+            host.create("beta")
+            host.agents_json.write_text(
+                json.dumps({"custom": {"keep": True}}), encoding="utf-8"
+            )
+            ws = host.set_home_workspace("beta")
+            self.assertEqual(ws.id, "beta")
+            data = json.loads(host.agents_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["home_workspace"], "beta")
+            self.assertEqual(data["default_workspace"], "beta")
+            self.assertEqual(data["custom"], {"keep": True})
+            self.assertEqual(host.home_workspace_id(), "beta")
+            self.assertTrue(host.workspace("beta").is_home)
+            self.assertFalse(host.workspace("alpha").is_home)
+            self.assertTrue(host.workspace("beta").to_dict()["is_home"])
+            self.assertFalse(host.workspace("alpha").to_dict()["is_home"])
+
+    def test_set_home_workspace_rejects_unknown_and_invalid_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("alpha")
+            before = host.agents_json.read_bytes()
+            with self.assertRaises(ValueError):
+                host.set_home_workspace("missing")
+            for bad in ("../x", "bad id", ""):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        host.set_home_workspace(bad)
+            self.assertEqual(host.agents_json.read_bytes(), before)
+
+    def test_home_workspace_rename_remains_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("alpha")
+            host.create("beta")
+            host.set_home_workspace("alpha")
+            ws = host.update_workspace("alpha", label="Home Base")
+            self.assertEqual(ws.label, "Home Base")
+            self.assertEqual(host.home_workspace_id(), "alpha")
+            self.assertTrue(ws.is_home)
+
+    def test_delete_home_workspace_refused_for_archive_and_hard_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("alpha")
+            host.create("beta")
+            host.set_home_workspace("alpha")
+            for hard in (False, True):
+                with self.subTest(hard=hard):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "^cannot delete home workspace; call set_home_workspace\\(\\) first$",
+                    ):
+                        host.delete("alpha", hard=hard)
+            self.assertTrue((host.workspaces_dir / "alpha" / "workspace.json").is_file())
+            self.assertFalse((host.workspaces_dir / ".trash").exists())
+
+    def test_old_home_workspace_can_be_deleted_after_transfer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("alpha")
+            host.create("beta")
+            host.set_home_workspace("alpha")
+            host.set_home_workspace("beta")
+            archive = host.delete("alpha")
+            self.assertFalse((host.workspaces_dir / "alpha").exists())
+            self.assertTrue((archive / "workspace.json").is_file())
+            self.assertEqual(host.home_workspace_id(), "beta")
 
 
 class TestWorkspaceWorkdirSchema(unittest.TestCase):

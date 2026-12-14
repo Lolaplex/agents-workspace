@@ -310,6 +310,21 @@ def _is_valid_id(raw: str) -> bool:
     return bool(raw) and bool(_ID_OK.match(raw)) and ".." not in raw
 
 
+def _validate_default_persona(value) -> str:
+    """Strict write-side default persona id; empty input means ``default``."""
+    if value is None:
+        return "default"
+    if not isinstance(value, str):
+        raise ValueError(f"invalid default_persona: {value!r}")
+    clean = value.strip()
+    if not clean:
+        return "default"
+    try:
+        return _valid_id(clean)
+    except ValueError as exc:
+        raise ValueError(f"invalid default_persona: {value!r}") from exc
+
+
 def new_user_id() -> str:
     """Collision-resistant user id (``u_<12hex>``)."""
     return f"u_{secrets.token_hex(6)}"
@@ -1547,6 +1562,7 @@ class Host:
         if not ws_id:
             ws_id = self._mint_workspace_id(env=env)
         clean_origin = _validate_origin_host_id(origin_host_id)
+        clean_persona = _validate_default_persona(persona)
         base = self.workspace(ws_id, env=env)
         policy = (
             base.sync_policy
@@ -1586,7 +1602,8 @@ class Host:
         if isolation or image:
             base = replace(base, isolation=isolation, image=image)
         ws = base.init(
-            label=label or ws_id, default_persona=persona or "default"
+            label=label or ws_id,
+            default_persona=clean_persona,
         )
         persona_dir = ws.personas / ws.default_persona
         persona_dir.mkdir(parents=True, exist_ok=True)
@@ -1619,7 +1636,32 @@ class Host:
         clean = _valid_id(ws_id)
         data = host_config(self)
         data["default_workspace"] = clean
+        data["home_workspace"] = clean
         _atomic_json_write(self.agents_json, data)
+
+    def home_workspace_id(self) -> str:
+        """Resolve the explicit home workspace, with legacy fallbacks."""
+        data = host_config(self)
+        for key in ("home_workspace", "default_workspace"):
+            raw = data.get(key)
+            candidate = raw.strip() if isinstance(raw, str) else ""
+            if candidate and self.workspace_exists(candidate):
+                return candidate
+        if self.workspace_exists("default"):
+            return "default"
+        found = self.list_workspaces()
+        return found[0].id if found else ""
+
+    def set_home_workspace(self, ws_id: str) -> "Workspace":
+        """Move the home/workspace default anchor to an existing workspace."""
+        clean = _valid_id(ws_id)
+        if not self.workspace_exists(clean):
+            raise ValueError(f"unknown workspace id: {clean!r}")
+        data = host_config(self)
+        data["home_workspace"] = clean
+        data["default_workspace"] = clean
+        _atomic_json_write(self.agents_json, data)
+        return self.workspace(clean)
 
     def _create_entry_workspace(self, env: Mapping[str, str] | None = None) -> "Workspace":
         """Bootstrap a fresh host with a collision-resistant entry workspace."""
@@ -1703,6 +1745,7 @@ class Host:
         ws_id: str,
         *,
         label: str | None = None,
+        default_persona: str | None = _UNSET,
         workdir: str | None = _UNSET,
         workdir_lock: bool | None = None,
         browser_profile: str | None = _UNSET,
@@ -1729,6 +1772,8 @@ class Host:
             clean_label = label.strip()
             if clean_label:
                 meta["label"] = clean_label
+        if default_persona is not _UNSET:
+            meta["default_persona"] = _validate_default_persona(default_persona)
         if workdir is not _UNSET:
             if workdir is None or not str(workdir).strip():
                 meta.pop("workdir", None)
@@ -1835,6 +1880,10 @@ class Host:
         or remove it entirely (``hard=True``). Returns the archive path or
         the removed root. Refuses the env-selected workspace."""
         ws_id = _valid_id(ws_id)
+        if ws_id == self.home_workspace_id():
+            raise ValueError(
+                "cannot delete home workspace; call set_home_workspace() first"
+            )
         selected = _clean(env if env is not None else os.environ, ENV_WORKSPACE)
         if selected and selected == ws_id:
             raise ValueError(
@@ -2199,6 +2248,11 @@ class Workspace:
     def is_syncable(self) -> bool:
         """True when this workspace may emit sync ops to remote devices."""
         return self.sync_policy in ("synced", "shared")
+
+    @property
+    def is_home(self) -> bool:
+        """True when this workspace is the host's explicit home anchor."""
+        return bool(self.id) and self.id == self.host.home_workspace_id()
 
     def allows_device(self, device_id: str) -> bool:
         """True when ``device_id`` is explicitly on the sync allowlist.
@@ -2616,7 +2670,9 @@ class Workspace:
                 "label": label or self.label or self.dir.name,
                 "created_at": meta.get("created_at")
                 or datetime.now(timezone.utc).isoformat(),
-                "default_persona": default_persona or self.default_persona or "default",
+                "default_persona": _validate_default_persona(
+                    default_persona or self.default_persona or "default"
+                ),
             }
         )
         if self.parent_workspace:
@@ -2897,6 +2953,7 @@ class Workspace:
             "id": self.id,
             "label": self.label,
             "default_persona": self.default_persona,
+            "is_home": self.is_home,
             "parent_workspace": self.parent_workspace,
             "origin_host_id": self.origin_host_id,
             "sync_policy": self.sync_policy,

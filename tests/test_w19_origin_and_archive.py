@@ -28,6 +28,13 @@ def _write_meta(root: Path, meta: dict) -> None:
     )
 
 
+def _host_with_home(tmp: str) -> Host:
+    host = Host.open(tmp)
+    host.create("home")
+    host.set_home_workspace("home")
+    return host
+
+
 class TestWorkspaceIdsAndOrigin(unittest.TestCase):
     def test_new_workspace_id_format_and_uniqueness(self):
         ids = {new_workspace_id() for _ in range(200)}
@@ -118,7 +125,7 @@ class TestWorkspaceIdsAndOrigin(unittest.TestCase):
 class TestArchiveLifecycle(unittest.TestCase):
     def test_archive_list_restore_roundtrip_preserves_files_and_origin(self):
         with tempfile.TemporaryDirectory() as tmp:
-            host = Host.open(tmp)
+            host = _host_with_home(tmp)
             ws = host.create(
                 "ws_demo", label="Demo Space", origin_host_id="host_remote123"
             )
@@ -149,7 +156,7 @@ class TestArchiveLifecycle(unittest.TestCase):
 
     def test_restore_refuses_when_workspace_id_already_exists(self):
         with tempfile.TemporaryDirectory() as tmp:
-            host = Host.open(tmp)
+            host = _host_with_home(tmp)
             host.create("ws_demo")
             archive = host.delete("ws_demo")
             host.create("ws_demo")
@@ -161,7 +168,7 @@ class TestArchiveLifecycle(unittest.TestCase):
 
     def test_purge_archived_workspace_permanently_deletes(self):
         with tempfile.TemporaryDirectory() as tmp:
-            host = Host.open(tmp)
+            host = _host_with_home(tmp)
             host.create("ws_demo")
             archive = host.delete("ws_demo")
             self.assertEqual(len(host.list_archived_workspaces()), 1)
@@ -208,7 +215,7 @@ class TestArchiveLifecycle(unittest.TestCase):
 
     def test_same_second_repeat_archive_does_not_nest_directories(self):
         with tempfile.TemporaryDirectory() as tmp:
-            host = Host.open(tmp)
+            host = _host_with_home(tmp)
             host.create("ws_demo")
             with patch("agents_workspace.workspace.datetime") as frozen:
                 frozen.now.return_value.strftime.return_value = _FIXED_STAMP
@@ -228,7 +235,7 @@ class TestArchiveLifecycle(unittest.TestCase):
 
     def test_archive_listing_and_restore_fall_back_to_name_for_missing_meta_id(self):
         with tempfile.TemporaryDirectory() as tmp:
-            host = Host.open(tmp)
+            host = _host_with_home(tmp)
             host.create("ws_demo", label="Demo Space")
             archive = host.delete("ws_demo")
             meta = _read_meta(archive)
