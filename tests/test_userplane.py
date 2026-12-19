@@ -13,10 +13,15 @@ from agents_workspace import Host  # noqa: E402
 from agents_workspace.members import add_member, write_members  # noqa: E402
 from agents_workspace.userplane import (  # noqa: E402
     UserPlaneUnavailable,
+    ensure_main_client,
+    ensure_specialist_roles,
     hardened_workspace_env,
     is_container_workspace,
     is_shared_workspace,
+    migrate_main_client_plane,
+    read_main_client,
     resolve_or_create_user,
+    update_main_client,
     user_memory_candidates,
     user_plane_memory,
     workspace_from_dir,
@@ -203,6 +208,84 @@ def test_user_memory_candidates_solo_legacy_order_and_shared_empty(host, monkeyp
 
     host.update_workspace("w1", sync_policy="shared")
     assert user_memory_candidates(host.workspace("w1")) == []
+
+
+def test_main_client_schema_seed_update_and_immutable_identity(host):
+    owner = host.ensure_owner_user()
+    ws = host.create("w1")
+    manifest = ws.personas / "default" / "persona.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "id": "default",
+                "name": "Felix Prime",
+                "system_append": "Coordinate specialists first.",
+                "model": "orchestrator-large",
+                "voice_profile": {"provider": "azure", "voice": "de-DE"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    seeded = migrate_main_client_plane(host, user=owner, workspaces=[ws])
+    row = seeded["main_client"]
+    assert seeded["created"] is True
+    assert row["id"] == "main_client"
+    assert row["name"] == "Felix Prime"
+    assert row["system_prompt"] == "Coordinate specialists first."
+    assert row["default_model"] == "orchestrator-large"
+    assert row["voice_profile"] == {"provider": "azure", "voice": "de-DE"}
+    assert (owner.dir / "main_client.json").is_file()
+
+    again = ensure_main_client(owner, seed_persona={"name": "Ignored"})
+    assert again["name"] == "Felix Prime"
+    updated = update_main_client(
+        owner,
+        {"name": "Klanker Prime", "avatar": "🜏", "system_prompt": "Route work."},
+    )
+    assert updated["name"] == "Klanker Prime"
+    assert updated["avatar"] == "🜏"
+    assert updated["created_at"] == row["created_at"]
+    with pytest.raises(ValueError, match="unknown or immutable"):
+        update_main_client(owner, {"id": "other"})
+    with pytest.raises(ValueError, match="voice_profile"):
+        update_main_client(owner, {"voice_profile": "bad"})
+
+
+def test_main_client_corrupt_file_fails_closed_and_update_is_loud(host):
+    owner = host.ensure_owner_user()
+    owner.main_client_file.write_text('{"id":"other"}\n', encoding="utf-8")
+    assert read_main_client(owner) is None
+    with pytest.raises(ValueError, match="main_client.id"):
+        ensure_main_client(owner)
+
+
+def test_specialist_role_migration_preserves_legacy_role_text(host):
+    owner = host.ensure_owner_user()
+    ws = host.create("w1")
+    for persona, role in (("default", "coordinator"), ("qa", "")):
+        pdir = ws.personas / persona
+        pdir.mkdir(parents=True, exist_ok=True)
+        row = {"id": persona, "name": persona.title(), "system_append": f"{persona} prompt"}
+        if role:
+            row["role"] = role
+        (pdir / "persona.json").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    changed = ensure_specialist_roles(ws)
+    assert changed == ["default", "qa"]
+    default_row = json.loads((ws.personas / "default" / "persona.json").read_text(encoding="utf-8"))
+    qa_row = json.loads((ws.personas / "qa" / "persona.json").read_text(encoding="utf-8"))
+    assert default_row["role"] == "specialist"
+    assert default_row["role_description"] == "coordinator"
+    assert default_row["system_append"] == "default prompt"
+    assert qa_row["role"] == "specialist"
+    assert "role_description" not in qa_row
+    assert ensure_specialist_roles(ws) == []
+
+    migrated = migrate_main_client_plane(host, user=owner, workspaces=[ws])
+    assert migrated["specialists"] == {}
+    assert migrated["main_client"]["id"] == "main_client"
 
 
 def test_resolve_or_create_user_owner_and_registered_explicit_user(host):

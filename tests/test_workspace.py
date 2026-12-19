@@ -450,6 +450,9 @@ class TestLifecycle(unittest.TestCase):
             ws = host.workspace("a")
             self.assertEqual(ws.default_persona, "chief")
             self.assertTrue((ws.personas / "chief" / "persona.json").is_file())
+            import json as _json
+            persona_row = _json.loads((ws.personas / "chief" / "persona.json").read_text(encoding="utf-8"))
+            self.assertEqual(persona_row["role"], "specialist")
 
     def test_migrate_moves_host_domains(self):
         with tempfile.TemporaryDirectory() as tmp:

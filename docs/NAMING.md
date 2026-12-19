@@ -8,7 +8,7 @@ Status: agreed with Felix on 10 Nov 2026 unless marked *(proposal, awaiting Feli
 | --- | --- | --- | --- |
 | **Host** | `AGENTS_HOST_DIR`, default `~/.agents` *(decided (Felix, 10.11.): '.agents' stays, level named 'Host')*, container `/data/.agents` | one `serve` per host | infra only: `keys/` (`*.ed25519`, `vapid.json`), `secrets/` (`host.json`, `ws-<id>.json`, `push.json`, `0700`/`0600`), `run/` (`serve.json`, `approvals/`, `prompts/`, `run/voice_inbox/`), `cache/`, `logs/` (`serve.log`), `clients/` (`desktop/`, `telegram.json`, `remotes.json`), `providers/`, `approval-allowlist.json`, `<host>/agents.json`, `<host>/mcp.json` + `<host>/mcp/ws-<id>.json`, `<host>/voice.json` (config only, keys in vault), `host_paths.json`, `AGENTS.md`/`CLAUDE.md` root inject targets (C62), `browser/sessions/<name>` (D-browser-profile), `archive/` (incl. `archive/unclassified/`) + `conflicts/<stamp>/` (migrate output), `doctor.d/*.json` (declarative consumer secret-hygiene checks for `agents-workspace doctor`). **No** host-wide `memory/` or `skills/` (D-host-layer). `<host>/users.json` (alias->user, + DID). |
 | **Workspace** | `<host>/workspaces/<id>/` | `AGENTS_WORKSPACE=<id>` (id only), passed per call | lazy `init()` creates `workspace.json` only; domains materialize on write (`memory/`, `skills/`, `modules/`, `rules/`, `schedules/`, `routine-runs/`, `relay/`, `traces/`, `calendar.json`, `store.db`, `personas/`, `work/`, `content/`, browser *artifacts*); ephemeral `run/{delegates,procs}/` (never synced); optional untrusted `<ws>/mcp.json` overlay (no `${ENV}` expansion); `sync_config.json` (no plaintext token); `<ws>/members.json` (user+role). Zero secrets inside `<ws>/`. |
-| **Persona** | `<ws>/personas/<id>/persona.json` | `AGENTS_PERSONA=<id>` | personas are equal, no hierarchy (a role e.g. CoS = a persona with a role description); first persona `default` is created with the workspace (renamable); inbox + explicit task ownership for handoffs; optional private notes; manifest + prompt addition (P2) |
+| **Persona** | `<ws>/personas/<id>/persona.json` | `AGENTS_PERSONA=<id>` | workspace personas are `role: "specialist"` background workers below the user-plane `main_client`; first persona `default` is created with the workspace (renamable); inbox + explicit task ownership for handoffs; optional private notes; manifest + prompt addition (P2) |
 | **Session** | `<ws>/personas/<p>/sessions/<ses>` | API/CLI only | id = ULID (decided (Klanker, technical, 10.11.) D-session-id); key = workspace + user + persona; `channel` and `workdir` are attributes (P2) |
 | *workdir* | any directory | `AGENTS_WORKDIR`, `--workdir` | NOT a level: cwd attribute of a session |
 
@@ -30,7 +30,7 @@ Status: agreed with Felix on 10 Nov 2026 unless marked *(proposal, awaiting Feli
     relay/ traces/ run/{delegates,procs}/ calendar.json store.db workspace.json work/
     exports/                    # agents-store markdown/projection exports (sync-safe); raw store.db + *.db-wal/*.db-shm NEVER file-synced
     mcp.json  members.json      # untrusted ws mcp overlay (no ${ENV}); members.json
-    personas/<p>/               # AGENTS_PERSONA=<id>; equal; first is 'default'; optional private notes; inbox
+    personas/<p>/               # AGENTS_PERSONA=<id>; specialists; first is 'default'; optional private notes; inbox
       persona.json
       sessions/<ses>            # ULID id; key ws+user+persona
 ```
@@ -48,7 +48,7 @@ Status: agreed with Felix on 10 Nov 2026 unless marked *(proposal, awaiting Feli
 10. agents-docs is archived and out of the plan (remove leftovers).
 11. First start mints a normal collision-resistant workspace `ws_<12hex>` labeled `Default` (renamable/deletable, no special role) and records it in `agents.json["default_workspace"]`. Legacy `default` remains an ordinary explicit workspace id: `Host.create("default")` and `AGENTS_WORKSPACE=default` create/open it when requested. `Host.select_workspace(..., strict=False)` uses `agents.json -> default_workspace` or existing `default` when several exist; `strict=True` raises when ambiguous.
 12. If no workdir is given: CLI = cwd, API = `<ws>/work` (D-workdir-default, decided Felix 10.11. 19:31).
-13. Personas are equal (no hierarchy). A role (e.g. CoS) is a persona with a role description. First persona `default` is created with the workspace. Explicit handoffs: inbox per persona + clear task ownership (D-persona-default, P2, decided Felix 10.11. 19:31).
+13. Workspace personas are specialist background workers below the singular user-plane `main_client`. `role` is the exact classification `"specialist"`; pre-split descriptive role text migrates to `role_description`. First persona `default` is created with the workspace. Explicit handoffs: inbox per persona + clear task ownership (D-persona-default, P2, decided Felix 10.11. 19:31).
 
 ### Variable / name table (old -> new)
 

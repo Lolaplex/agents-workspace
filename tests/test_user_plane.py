@@ -71,6 +71,7 @@ class TestUserDomains(UserPlaneTestCase):
         self.assertEqual(user.domain("calendar"), user.dir / "calendar.json")
         self.assertEqual(user.domain("profile"), user.dir / "memory" / "profile.md")
         self.assertEqual(user.domain("user"), user.dir / "user.json")
+        self.assertEqual(user.domain("main_client"), user.dir / "main_client.json")
         self.assertEqual(user.store, user.store_db)
         self.assertEqual(user.user_md, user.dir / "memory" / "USER.md")
         self.assertEqual(user.projects_md, user.dir / "memory" / "PROJECTS.md")
@@ -726,6 +727,12 @@ class TestUserSplitMigration(UserPlaneTestCase):
         self.assertTrue((udir / "rules" / "r.md").is_file())
         self.assertTrue((udir / "skills" / "s.md").is_file())
         self.assertTrue((udir / "calendar.json").is_file())
+        self.assertTrue((udir / "main_client.json").is_file())
+        import json as _json
+        main_client = _json.loads((udir / "main_client.json").read_text(encoding="utf-8"))
+        self.assertEqual(main_client["id"], "main_client")
+        persona = _json.loads((ws.personas / "default" / "persona.json").read_text(encoding="utf-8"))
+        self.assertEqual(persona["role"], "specialist")
         # workspace-scoped artifacts stay
         self.assertTrue((ws.traces / "t.jsonl").is_file())
         self.assertTrue((ws.personas).is_dir())
