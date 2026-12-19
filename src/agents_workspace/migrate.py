@@ -688,6 +688,18 @@ def execute_user_split(
         real_uid = uid
     else:
         real_uid = host.ensure_owner_user().id
+    # MAIN-1 wave A: profile/role separation is user-plane metadata, not a
+    # byte move, so it cannot ride the rollback log. Apply it before the
+    # artifact move and keep it idempotent across repeated migration runs.
+    selected = host.workspace(ws_id) if ws_id else host.resolve_entry_workspace()
+    others = [ws for ws in host.list_workspaces() if str(ws.id) != str(selected.id)]
+    from .userplane import migrate_main_client_plane
+
+    migrate_main_client_plane(
+        host,
+        user=host.user(real_uid),
+        workspaces=[selected, *others],
+    )
     moves = plan_user_split(host, ws_id=ws_id, user_id=real_uid)
     if not moves:
         return moves, None

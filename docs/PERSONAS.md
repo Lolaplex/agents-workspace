@@ -25,14 +25,16 @@ home; it extends, never contradicts, the P1 naming spec in
 
 ## Persona rules (decided)
 
-1. **Personas are equal.** There is no hierarchy and no hidden
-   default-persona privilege. `workspace.json` `default_persona` is
-   initial-selection metadata only, not a layer.
+1. **Personas are specialists.** They are workspace-scoped background
+   workers below the singular user-plane `main_client`; no workspace persona
+   is a second top-level client. `workspace.json` `default_persona` is
+   initial-selection and migration-seed metadata only, not a layer.
 2. **First persona is `default`.** Creating a workspace creates
-   `<ws>/personas/default/persona.json`. It is renamable and carries
-   no special role.
-3. **A role is description text.** A "Chief of Staff" is a persona
-   with a `role` field in `persona.json`, not a superior level.
+   `<ws>/personas/default/persona.json` with `role: "specialist"`. It is
+   renamable and carries no routing privilege.
+3. **`role` is a classification.** MAIN-1 uses the exact value
+   `"specialist"`; pre-split free-text role descriptions migrate to
+   `role_description` instead of being deleted.
 4. **Loading order.** `runner.loop` reads
    `<ws>/personas/<id>/persona.json` first and falls back to package
    personas; a workspace definition overrides a package definition of

@@ -7,9 +7,11 @@ routes, and user-store replication.
 """
 from __future__ import annotations
 
+import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Mapping
+from typing import Iterable, Mapping
 
 
 def is_shared_workspace(ws) -> bool:
@@ -199,6 +201,235 @@ def user_memory_candidates(ws, *, actor: object = None) -> list[Path]:
             seen.add(key)
             deduped.append(path)
     return deduped
+
+
+MAIN_CLIENT_ID = "main_client"
+MAIN_CLIENT_NAME = "Klanker"
+MAIN_CLIENT_MUTABLE_FIELDS = frozenset(
+    {"name", "avatar", "default_model", "system_prompt", "voice_profile"}
+)
+
+
+def _json_object(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _atomic_write_json(path: Path, data: Mapping) -> None:
+    from .workspace import _atomic_json_write
+
+    _atomic_json_write(path, dict(data))
+
+
+def _main_client_text(value, field: str, *, allow_empty: bool = True) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"main_client.{field} must be a string")
+    clean = " ".join(value.split()) if field == "name" else value.strip()
+    if not allow_empty and not clean:
+        raise ValueError(f"main_client.{field} must not be empty")
+    return clean
+
+
+def _normalize_main_client(data: Mapping) -> dict:
+    if str(data.get("id") or "") != MAIN_CLIENT_ID:
+        raise ValueError("main_client.id must be 'main_client'")
+    created_at = str(data.get("created_at") or "").strip()
+    if not created_at:
+        raise ValueError("main_client.created_at is required")
+    voice = data.get("voice_profile")
+    if voice is None:
+        voice = {}
+    if not isinstance(voice, dict):
+        raise ValueError("main_client.voice_profile must be an object")
+    try:
+        json.dumps(voice)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("main_client.voice_profile must be JSON serializable") from exc
+    out = dict(data)
+    out.update(
+        {
+            "id": MAIN_CLIENT_ID,
+            "name": _main_client_text(data.get("name") or MAIN_CLIENT_NAME, "name", allow_empty=False),
+            "avatar": _main_client_text(data.get("avatar"), "avatar"),
+            "default_model": _main_client_text(data.get("default_model"), "default_model"),
+            "system_prompt": _main_client_text(data.get("system_prompt"), "system_prompt"),
+            "voice_profile": dict(voice),
+            "created_at": created_at,
+        }
+    )
+    return out
+
+
+def read_main_client(user) -> dict | None:
+    """Read the singular main-client profile; malformed state fails closed."""
+    path = Path(user.main_client_file)
+    if not path.is_file():
+        return None
+    data = _json_object(path)
+    if data is None:
+        return None
+    try:
+        return _normalize_main_client(data)
+    except ValueError:
+        return None
+
+
+def ensure_main_client(user, *, seed_persona: Mapping | None = None) -> dict:
+    """Idempotently create ``<host>/users/<uid>/main_client.json``.
+
+    The entity id is fixed, so exactly one default client exists per user
+    plane. An existing valid profile always wins; a seed only fills the first
+    creation. There is deliberately no delete API.
+    """
+    path = Path(user.main_client_file)
+    if path.is_file():
+        data = _json_object(path)
+        if data is None:
+            raise ValueError(f"corrupt main client profile: {path}")
+        return _normalize_main_client(data)
+    seed = dict(seed_persona or {})
+    prompt = seed.get("system_append")
+    if not isinstance(prompt, str) or not prompt.strip():
+        prompt = seed.get("prompt")
+    voice = seed.get("voice_profile") if isinstance(seed.get("voice_profile"), dict) else {}
+    data = {
+        "id": MAIN_CLIENT_ID,
+        "name": _main_client_text(seed.get("name") or MAIN_CLIENT_NAME, "name", allow_empty=False),
+        "avatar": _main_client_text(seed.get("avatar"), "avatar"),
+        "default_model": _main_client_text(seed.get("model") or seed.get("default_model"), "default_model"),
+        "system_prompt": _main_client_text(prompt, "system_prompt"),
+        "voice_profile": dict(voice),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(path, data)
+    return dict(data)
+
+
+def update_main_client(user, updates: Mapping) -> dict:
+    """Patch mutable main-client fields atomically.
+
+    ``id`` and ``created_at`` are immutable and unknown keys are rejected so
+    clients cannot invent peer-incompatible profile shapes.
+    """
+    if not isinstance(updates, Mapping):
+        raise ValueError("main_client updates must be an object")
+    unknown = sorted(str(key) for key in updates if key not in MAIN_CLIENT_MUTABLE_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown or immutable main_client fields: {', '.join(unknown)}")
+    current = ensure_main_client(user)
+    data = dict(current)
+    for key, value in updates.items():
+        if key == "voice_profile":
+            if not isinstance(value, dict):
+                raise ValueError("main_client.voice_profile must be an object")
+            data[key] = dict(value)
+        else:
+            data[key] = _main_client_text(value, key, allow_empty=key != "name")
+    data = _normalize_main_client(data)
+    _atomic_write_json(Path(user.main_client_file), data)
+    return data
+
+
+def _persona_manifest_rows(ws) -> list[tuple[str, Path, dict]]:
+    root = Path(ws.personas)
+    if not root.is_dir():
+        return []
+    try:
+        from .workspace import _is_valid_id
+    except Exception:  # noqa: BLE001
+        return []
+    rows: list[tuple[str, Path, dict]] = []
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir() or entry.name.startswith(".") or not _is_valid_id(entry.name):
+            continue
+        manifest = entry / "persona.json"
+        data = _json_object(manifest) if manifest.is_file() else None
+        if data is not None:
+            rows.append((entry.name, manifest, data))
+    return rows
+
+
+def ensure_specialist_roles(ws) -> list[str]:
+    """Mark every local workspace persona manifest as ``role='specialist'``.
+
+    Legacy free-text role descriptions move to ``role_description`` once; the
+    persona itself and every other manifest field remain intact. Corrupt or
+    non-canonical persona directories are untouched and reported only by
+    absence from the returned changed-id list.
+    """
+    changed: list[str] = []
+    for persona_id, manifest, data in _persona_manifest_rows(ws):
+        old_role = data.get("role")
+        if isinstance(old_role, str) and old_role.strip() == "specialist":
+            continue
+        row = dict(data)
+        if isinstance(old_role, str) and old_role.strip() and not str(row.get("role_description") or "").strip():
+            row["role_description"] = old_role.strip()
+        row["id"] = persona_id
+        row["role"] = "specialist"
+        _atomic_write_json(manifest, row)
+        changed.append(persona_id)
+    return changed
+
+
+def default_persona_manifest(ws) -> dict:
+    """Default-persona manifest used as the first main-client seed."""
+    persona_id = str(getattr(ws, "default_persona", "") or "default")
+    for row_id, _manifest, data in _persona_manifest_rows(ws):
+        if row_id == persona_id:
+            return dict(data)
+    return {}
+
+
+def seed_main_client_from_workspace(user, ws) -> dict:
+    """Seed the user's main client from ``ws``'s default persona once."""
+    return ensure_main_client(user, seed_persona=default_persona_manifest(ws))
+
+
+def _ordered_host_workspaces(host) -> list:
+    rows = list(host.list_workspaces())
+    try:
+        from .workspace import host_config
+
+        cfg = host_config(host)
+    except Exception:  # noqa: BLE001
+        cfg = {}
+    preferred = str(cfg.get("default_workspace") or cfg.get("home_workspace") or "")
+    return sorted(rows, key=lambda ws: (str(ws.id) != preferred, str(ws.id)))
+
+
+def migrate_main_client_plane(host, *, user=None, workspaces: Iterable | None = None) -> dict:
+    """Wave-A user-plane migration for one host.
+
+    Creates exactly one fixed-id main client for the target user, seeded by
+    the preferred workspace's default persona when possible, then marks every
+    local persona manifest in every supplied/known workspace as a specialist.
+    The operation is idempotent and never deletes personas or profiles.
+    """
+    target = user if user is not None else host.ensure_owner_user()
+    rows = list(workspaces) if workspaces is not None else _ordered_host_workspaces(host)
+    existed = Path(target.main_client_file).is_file()
+    if rows:
+        seed_main_client_from_workspace(target, rows[0])
+    else:
+        ensure_main_client(target)
+    specialists: dict[str, list[str]] = {}
+    for ws in rows:
+        changed = ensure_specialist_roles(ws)
+        if changed:
+            specialists[str(ws.id)] = changed
+    return {
+        "user_id": str(target.id),
+        "main_client": read_main_client(target),
+        "created": not existed,
+        "specialists": specialists,
+    }
 
 
 class UserPlaneUnavailable(ValueError):

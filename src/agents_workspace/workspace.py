@@ -145,7 +145,8 @@ FILE_DOMAINS = (
 # human carries across workspaces and devices. Memory/rules/skills stay
 # lazy — init writes user.json only, never empty domain dirs.
 USER_DIR_DOMAINS = ("memory", "rules", "skills", "persona-templates")
-USER_FILE_DOMAINS = ("config", "store", "calendar", "profile", "user")
+USER_FILE_DOMAINS = ("config", "store", "calendar", "profile", "user", "main_client")
+MAIN_CLIENT_ID = "main_client"
 # A user store can NEVER be "shared": multi-member workspaces are exactly
 # what the privacy gate isolates users from.
 _USER_SYNC_POLICIES = frozenset({"local", "synced"})
@@ -1613,6 +1614,7 @@ class Host:
                 json.dumps(
                     {
                         "id": ws.default_persona,
+                        "role": "specialist",
                         "created_at": datetime.now(timezone.utc).isoformat(),
                     },
                     indent=2,
@@ -2049,6 +2051,10 @@ class User:
         return self.dir / "user.json"
 
     @property
+    def main_client_file(self) -> Path:
+        return self.dir / "main_client.json"
+
+    @property
     def config(self) -> Path:
         return self.dir / "config.json"
 
@@ -2088,6 +2094,7 @@ class User:
             "calendar": self.calendar,
             "profile": self.profile,
             "user": self.user_file,
+            "main_client": self.main_client_file,
         }
         if key in table:
             return table[key]
@@ -2178,6 +2185,26 @@ class User:
             sync_hosts=hosts,
         )
 
+    # --- main client -----------------------------------------------------
+
+    def read_main_client(self) -> dict | None:
+        """The singular user-plane main client profile, or ``None``."""
+        from .userplane import read_main_client
+
+        return read_main_client(self)
+
+    def ensure_main_client(self, *, seed_persona: Mapping | None = None) -> dict:
+        """Create/read the non-deletable ``main_client`` profile."""
+        from .userplane import ensure_main_client
+
+        return ensure_main_client(self, seed_persona=seed_persona)
+
+    def update_main_client(self, updates: Mapping) -> dict:
+        """Update mutable ``main_client`` fields; id/created_at stay immutable."""
+        from .userplane import update_main_client
+
+        return update_main_client(self, updates)
+
     # --- reporting -------------------------------------------------------
 
     def to_dict(self) -> dict:
@@ -2194,6 +2221,7 @@ class User:
             "store": str(self.store_db),
             "calendar": str(self.calendar),
             "profile": str(self.profile),
+            "main_client": str(self.main_client_file),
             "user_md": str(self.user_md),
             "projects_md": str(self.projects_md),
         }

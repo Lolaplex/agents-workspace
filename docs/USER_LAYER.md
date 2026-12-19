@@ -18,12 +18,21 @@ calendar and profile a human carries with them across every workspace and
 ```
 <host>/users/<uid>/
   user.json            # id, did, display_name, sync_policy, sync_hosts
+  main_client.json     # singular primary client profile (lazy, fixed id)
   memory/              # USER.md, PROJECTS.md, profile.md, notes/, ...
   rules/  skills/  persona-templates/
   config.json  calendar.json  store.db
 ```
 
-Init is strictly lazy: `user.json` only, never empty domain dirs.
+Init is strictly lazy: `user.json` only, never empty domain dirs. The
+main-client profile is also lazy: readers use `ensure_main_client()` /
+`migrate_main_client_plane()` and get exactly one fixed-id
+`main_client` entity. Its schema is `id`, `name` (default `"Klanker"`),
+`avatar`, `default_model`, `system_prompt`, `voice_profile`, `created_at`.
+`id` and `created_at` are immutable, unknown fields are rejected by the
+update helper, and there is no delete API. Workspace personas are background
+specialists; migration marks their manifests `role: "specialist"` and moves
+legacy free-text role values to `role_description` once.
 
 ## Owner-user convergence
 

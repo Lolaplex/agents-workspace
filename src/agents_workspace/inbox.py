@@ -8,7 +8,7 @@ Ownership is therefore singular by construction: the persona whose
 ``inbox/`` directory contains the file owns the task. A handoff moves
 the file to the target persona's inbox and appends a ``handoff`` event
 to the task's event log. There is no implicit default-persona
-privilege and no hierarchy — a role is persona description text only.
+privilege; every workspace persona is a specialist background worker.
 
 Filesystem only; no network, no daemons.
 """
