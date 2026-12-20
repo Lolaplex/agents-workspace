@@ -213,7 +213,7 @@ MAIN_CLIENT_MUTABLE_FIELDS = frozenset(
 def _json_object(path: Path) -> dict | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -334,6 +334,113 @@ def update_main_client(user, updates: Mapping) -> dict:
     data = _normalize_main_client(data)
     _atomic_write_json(Path(user.main_client_file), data)
     return data
+
+
+RESERVED_USER_SPECIALIST_SLUGS = frozenset({"default", MAIN_CLIENT_ID})
+
+
+def _user_for_specialists(host, uid: str):
+    """Resolve an initialized local user plane without owner inference."""
+    raw = str(uid or "").strip()
+    if not raw:
+        raise ValueError("user specialist uid is required")
+    return host.resolve_user(raw, create=False)
+
+
+def _user_specialist_slug(slug) -> str:
+    if not isinstance(slug, str):
+        raise ValueError("user specialist slug must be a string")
+    clean = slug.strip()
+    try:
+        from .workspace import _valid_id
+
+        clean = _valid_id(clean)
+    except ValueError as exc:
+        raise ValueError(f"invalid user specialist slug: {slug!r}") from exc
+    if clean.lower() in RESERVED_USER_SPECIALIST_SLUGS:
+        raise ValueError(f"reserved user specialist slug: {slug!r}")
+    return clean
+
+
+def _user_specialist_path(host, uid: str, slug: str) -> Path:
+    user = _user_for_specialists(host, uid)
+    return Path(user.specialists_dir) / f"{_user_specialist_slug(slug)}.json"
+
+
+def _normalize_user_specialist(slug: str, data: Mapping) -> dict:
+    if not isinstance(data, Mapping):
+        raise ValueError("user specialist data must be an object")
+    row = dict(data)
+    existing = row.get("id")
+    if existing not in (None, "") and str(existing) != slug:
+        raise ValueError("user specialist id must match its slug")
+    existing_slug = row.get("slug")
+    if existing_slug not in (None, "") and str(existing_slug) != slug:
+        raise ValueError("user specialist slug field must match its slug")
+    if row.get("role") not in (None, "", "specialist"):
+        raise ValueError("user specialist role must be 'specialist'")
+    row["id"] = slug
+    row["role"] = "specialist"
+    try:
+        json.dumps(row)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("user specialist data must be JSON serializable") from exc
+    return row
+
+
+def _read_user_specialist(path: Path, slug: str) -> dict | None:
+    data = _json_object(path)
+    if data is None or str(data.get("id") or "") != slug:
+        return None
+    if data.get("role") not in (None, "", "specialist"):
+        return None
+    out = dict(data)
+    out["role"] = "specialist"
+    return out
+
+
+def list_user_specialists(host, uid: str) -> list[dict]:
+    """List valid personal specialist manifests for one initialized user.
+
+    Rows are sorted by slug. Reserved ids, malformed JSON, wrong shapes, and
+    id/slug mismatches fail closed by omission rather than being surfaced as
+    specialists.
+    """
+    user = _user_for_specialists(host, uid)
+    root = Path(user.specialists_dir)
+    if not root.is_dir():
+        return []
+    rows: list[dict] = []
+    for path in sorted(root.glob("*.json")):
+        slug = path.stem
+        try:
+            slug = _user_specialist_slug(slug)
+        except ValueError:
+            continue
+        row = _read_user_specialist(path, slug)
+        if row is not None:
+            rows.append(row)
+    return rows
+
+
+def write_user_specialist(host, uid: str, slug: str, data: Mapping) -> dict:
+    """Create or replace one personal specialist manifest atomically."""
+    clean = _user_specialist_slug(slug)
+    row = _normalize_user_specialist(clean, data)
+    path = _user_specialist_path(host, uid, clean)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(path, row)
+    return dict(row)
+
+
+def delete_user_specialist(host, uid: str, slug: str) -> bool:
+    """Delete one personal specialist manifest; missing rows return False."""
+    path = _user_specialist_path(host, uid, slug)
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _persona_manifest_rows(ws) -> list[tuple[str, Path, dict]]:

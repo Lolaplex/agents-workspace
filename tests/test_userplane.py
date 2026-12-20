@@ -18,10 +18,13 @@ from agents_workspace.userplane import (  # noqa: E402
     hardened_workspace_env,
     is_container_workspace,
     is_shared_workspace,
+    list_user_specialists,
     migrate_main_client_plane,
     read_main_client,
     resolve_or_create_user,
     update_main_client,
+    write_user_specialist,
+    delete_user_specialist,
     user_memory_candidates,
     user_plane_memory,
     workspace_from_dir,
@@ -320,3 +323,70 @@ def test_workspace_from_dir_roundtrip_and_rejects_foreign_shapes(host, tmp_path)
     assert workspace_from_dir(tmp_path) is None
     assert workspace_from_dir(None) is None
     assert workspace_from_dir(host.dir / "workspaces" / "missing") is None
+
+
+def test_user_specialists_crud_roundtrip_and_reserved_slugs(host):
+    owner = host.ensure_owner_user()
+    assert owner.specialists_dir == owner.dir / "specialists"
+    assert owner.domain("specialists") == owner.specialists_dir
+    assert list_user_specialists(host, owner.id) == []
+
+    row = write_user_specialist(
+        host,
+        owner.id,
+        "researcher",
+        {"name": "Researcher", "system_prompt": "Find primary sources."},
+    )
+    assert row["id"] == "researcher"
+    assert row["role"] == "specialist"
+    assert (owner.specialists_dir / "researcher.json").is_file()
+
+    rows = list_user_specialists(host, owner.id)
+    assert rows == [row]
+
+    updated = write_user_specialist(
+        host,
+        owner.id,
+        "researcher",
+        {"id": "researcher", "name": "Deep Researcher"},
+    )
+    assert updated["name"] == "Deep Researcher"
+    assert list_user_specialists(host, owner.id)[0]["name"] == "Deep Researcher"
+
+    for reserved in ("default", "main_client"):
+        with pytest.raises(ValueError, match="reserved user specialist slug"):
+            write_user_specialist(host, owner.id, reserved, {"name": "bad"})
+        with pytest.raises(ValueError, match="reserved user specialist slug"):
+            delete_user_specialist(host, owner.id, reserved)
+
+    assert delete_user_specialist(host, owner.id, "researcher") is True
+    assert delete_user_specialist(host, owner.id, "researcher") is False
+    assert list_user_specialists(host, owner.id) == []
+
+
+def test_user_specialists_validate_identity_shape_and_skip_corrupt_rows(host):
+    owner = host.ensure_owner_user()
+    with pytest.raises(ValueError, match="must match its slug"):
+        write_user_specialist(host, owner.id, "researcher", {"id": "other"})
+    with pytest.raises(ValueError, match="role must be 'specialist'"):
+        write_user_specialist(host, owner.id, "researcher", {"role": "main_client"})
+    with pytest.raises(ValueError, match="JSON serializable"):
+        write_user_specialist(host, owner.id, "researcher", {"bad": object()})
+    with pytest.raises(ValueError, match="invalid user specialist slug"):
+        write_user_specialist(host, owner.id, "../evil", {})
+    with pytest.raises(ValueError):
+        list_user_specialists(host, "u_missing000")
+
+    owner.specialists_dir.mkdir(parents=True, exist_ok=True)
+    (owner.specialists_dir / "broken.json").write_text("{corrupt", encoding="utf-8")
+    (owner.specialists_dir / "mismatch.json").write_text(
+        json.dumps({"id": "other", "name": "Mismatch"}) + "\n", encoding="utf-8"
+    )
+    (owner.specialists_dir / "default.json").write_text(
+        json.dumps({"id": "default", "name": "Reserved"}) + "\n", encoding="utf-8"
+    )
+    (owner.specialists_dir / "badrole.json").write_text(
+        json.dumps({"id": "badrole", "role": "main_client"}) + "\n", encoding="utf-8"
+    )
+    write_user_specialist(host, owner.id, "accounting", {"name": "Accounting"})
+    assert [row["id"] for row in list_user_specialists(host, owner.id)] == ["accounting"]

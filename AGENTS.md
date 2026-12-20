@@ -9,7 +9,8 @@
   Every data workspace lives at `<host>/workspaces/<id>` and is
   selected by id (`AGENTS_WORKSPACE`), never by a process-global root.
 - **User plane**: `<host>/users/<uid>/` is the orthogonal per-human layer
-  (memory, rules, skills, persona-templates, calendar, `user.json`) —
+  (memory, rules, skills, persona-templates, specialists, calendar,
+  `user.json`) —
   see `docs/USER_LAYER.md`. Containers never receive
   `AGENTS_USER`/`AGENTS_USER_DIR`. Solo non-container roles keep the
   host-owner default; shared or multi-member workspaces have no ambient

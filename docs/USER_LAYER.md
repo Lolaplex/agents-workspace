@@ -20,7 +20,7 @@ calendar and profile a human carries with them across every workspace and
   user.json            # id, did, display_name, sync_policy, sync_hosts
   main_client.json     # singular primary client profile (lazy, fixed id)
   memory/              # USER.md, PROJECTS.md, profile.md, notes/, ...
-  rules/  skills/  persona-templates/
+  rules/  skills/  persona-templates/  specialists/
   config.json  calendar.json  store.db
 ```
 
@@ -33,6 +33,16 @@ main-client profile is also lazy: readers use `ensure_main_client()` /
 update helper, and there is no delete API. Workspace personas are background
 specialists; migration marks their manifests `role: "specialist"` and moves
 legacy free-text role values to `role_description` once.
+
+Personal specialists live as slug-bound JSON manifests in the lazy
+`specialists/` domain (`<slug>.json`). `write_user_specialist()` validates
+the canonical slug, pins `id` to that slug and `role` to `"specialist"`,
+requires JSON-serializable object data, and writes atomically;
+`list_user_specialists()` returns valid rows sorted by slug and omits
+malformed, reserved, or id-mismatched files fail-closed;
+`delete_user_specialist()` removes exactly one manifest. The singular client
+identity is not a specialist: `default` and `main_client` are reserved and
+rejected by both write and delete paths.
 
 ## Owner-user convergence
 
