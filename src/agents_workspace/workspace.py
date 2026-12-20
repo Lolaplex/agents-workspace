@@ -142,9 +142,15 @@ FILE_DOMAINS = (
 )
 
 # User plane (<host>/users/<uid>/): the orthogonal identity/memory layer a
-# human carries across workspaces and devices. Memory/rules/skills stay
-# lazy — init writes user.json only, never empty domain dirs.
-USER_DIR_DOMAINS = ("memory", "rules", "skills", "persona-templates")
+# human carries across workspaces and devices. Memory/rules/skills/specialists
+# stay lazy — init writes user.json only, never empty domain dirs.
+USER_DIR_DOMAINS = (
+    "memory",
+    "rules",
+    "skills",
+    "persona-templates",
+    "specialists",
+)
 USER_FILE_DOMAINS = ("config", "store", "calendar", "profile", "user", "main_client")
 MAIN_CLIENT_ID = "main_client"
 # A user store can NEVER be "shared": multi-member workspaces are exactly
@@ -2045,6 +2051,10 @@ class User:
     @property
     def persona_templates(self) -> Path:
         return self.dir / "persona-templates"
+
+    @property
+    def specialists_dir(self) -> Path:
+        return self.dir / "specialists"
 
     @property
     def user_file(self) -> Path:

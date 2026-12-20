@@ -55,7 +55,7 @@ class TestUserDomains(UserPlaneTestCase):
         uid = host.owner_user_id(create=True, env={})
         user = host.user(uid).init()
         self.assertTrue(user.user_file.is_file())
-        for domain in ("memory", "rules", "skills", "persona-templates"):
+        for domain in ("memory", "rules", "skills", "persona-templates", "specialists"):
             self.assertFalse(
                 (user.dir / domain).exists(), f"{domain} must stay lazy"
             )
