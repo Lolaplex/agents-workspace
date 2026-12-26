@@ -1249,6 +1249,32 @@ class TestWorkspaceWorkdirSchema(unittest.TestCase):
             self.assertNotIn("AGENTS_WORKDIR_LOCK", env_b)
             self.assertNotEqual(env_a["AGENTS_WORKDIR"], env_b["AGENTS_WORKDIR"])
 
+    def test_env_allowlist_includes_workspace_work_dir_when_redirected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.dir.mkdir(parents=True, exist_ok=True)
+            proj = Path(tmp) / "elsewhere"
+            proj.mkdir()
+            ws = host.update_workspace(host.create("a").id, workdir=str(proj))
+            env = ws.env({})
+            allow = env.get("AGENTS_WORKDIR_ALLOW", "").split(os.pathsep)
+            self.assertIn(str(ws.workdir), allow)
+            # attached folders also survive alongside the workspace work dir
+            host.set_folders(ws.id, [str(proj)])
+            ws = host.workspace("a")
+            env = ws.env({})
+            allow = env.get("AGENTS_WORKDIR_ALLOW", "").split(os.pathsep)
+            self.assertIn(str(ws.workdir), allow)
+            self.assertIn(str(proj), allow)
+
+    def test_env_no_allowlist_when_default_workdir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.dir.mkdir(parents=True, exist_ok=True)
+            ws = host.create("a")
+            env = ws.env({})
+            self.assertNotIn("AGENTS_WORKDIR_ALLOW", env)
+
     def test_explicit_env_workdir_beats_workspace_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             host = Host.open(tmp)

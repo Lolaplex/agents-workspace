@@ -2909,15 +2909,26 @@ class Workspace:
             attached = self.host.get_folders(self.id) if self.host else []
         except Exception:  # noqa: BLE001 - unreadable host_paths is no folders
             attached = []
-        if attached:
-            existing = [
-                part.strip()
-                for part in str(out.get("AGENTS_WORKDIR_ALLOW") or "").split(os.pathsep)
-                if part.strip()
-            ]
-            for folder in attached:
-                if folder not in existing:
-                    existing.append(folder)
+        existing = [
+            part.strip()
+            for part in str(out.get("AGENTS_WORKDIR_ALLOW") or "").split(os.pathsep)
+            if part.strip()
+        ]
+        for folder in attached:
+            if folder not in existing:
+                existing.append(folder)
+        # Keep the workspace's own work dir readable when the resolved
+        # workdir is redirected elsewhere, so chat attachments under
+        # <ws>/work/.relay-inbox stay inside the allowlist.
+        try:
+            same_workdir = workdir_p.resolve(strict=False) == self.workdir.resolve(strict=False)
+        except OSError:
+            same_workdir = str(workdir_p) == str(self.workdir)
+        if not same_workdir and not _blocked_host_dir(self.host, self.workdir):
+            own = str(self.workdir)
+            if own not in existing:
+                existing.append(own)
+        if existing:
             out["AGENTS_WORKDIR_ALLOW"] = os.pathsep.join(existing)
         if persona:
             out["AGENTS_PERSONA"] = persona
