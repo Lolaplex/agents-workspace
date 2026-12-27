@@ -49,15 +49,20 @@ def known_apps() -> list[App]:
     else:
         config = home / ".config"
         zed = config / "zed"
+    extensions = config / "Code" / "User" / "globalStorage"
     return [
         App("claude-code", "Claude Code", home / ".claude.json"),
         App("claude-desktop", "Claude Desktop",
             config / "Claude" / "claude_desktop_config.json"),
+        App("cline", "Cline", extensions / "saoudrizwan.claude-dev" / "settings"
+            / "cline_mcp_settings.json"),
         App("codex", "Codex", home / ".codex" / "config.toml", "mcp_servers"),
         App("cursor", "Cursor", home / ".cursor" / "mcp.json"),
         App("gemini", "Gemini CLI", home / ".gemini" / "settings.json"),
         App("antigravity", "Antigravity",
             home / ".gemini" / "config" / "mcp_config.json"),
+        App("roo", "Roo Code", extensions / "rooveterinaryinc.roo-cline" / "settings"
+            / "mcp_settings.json"),
         App("vscode", "VS Code", config / "Code" / "User" / "mcp.json", "servers"),
         App("windsurf", "Windsurf",
             home / ".codeium" / "windsurf" / "mcp_config.json"),
@@ -87,8 +92,11 @@ def list_apps() -> list[dict]:
     return rows
 
 
-def set_connected(app_id: str, connected: bool) -> list[dict]:
+def set_connected(app_id: str, connected: bool,
+                  tools: tuple[str, ...] = tuple(TOOLS)) -> list[dict]:
     """Add or remove the suite's tools in one app, or in ``all`` apps.
+
+    A package that registers only itself names itself in ``tools``.
 
     One unreadable settings file does not stop the others; its row carries
     the error. The file itself is left alone then.
@@ -96,10 +104,12 @@ def set_connected(app_id: str, connected: bool) -> list[dict]:
     chosen = [a for a in known_apps() if a.installed and app_id in (a.id, "all")]
     if not chosen:
         raise KeyError(f"no such agent app on this computer: {app_id}")
+    entries = tool_entries() if connected else {}
+    changes = {name: entries.get(name) for name in tools}
     failed = {}
     for app in chosen:
         try:
-            _write(app, tool_entries() if connected else {})
+            _write(app, changes)
         except (OSError, ValueError) as exc:
             failed[app.id] = str(exc)
     ids = {a.id for a in chosen}
@@ -107,12 +117,12 @@ def set_connected(app_id: str, connected: bool) -> list[dict]:
             for row in list_apps() if row["id"] in ids]
 
 
-def _write(app: App, wanted: dict[str, dict]) -> None:
+def _write(app: App, changes: dict[str, dict | None]) -> None:
     before = text = _read(app.path)
     edit = _edit_toml if app.path.suffix == ".toml" else _edit_json
-    for name in TOOLS:
-        if name in wanted or name in _servers(app, text):
-            text = edit(text, app.key, name, wanted.get(name))
+    for name, entry in changes.items():
+        if entry or name in _servers(app, text):
+            text = edit(text, app.key, name, entry)
     _servers(app, text)  # never store something the app cannot read
     if text == before:
         return
