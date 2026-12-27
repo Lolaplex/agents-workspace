@@ -52,6 +52,15 @@ def cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_apps(args: argparse.Namespace) -> int:
+    from .apps import list_apps, set_connected
+
+    rows = (list_apps() if args.action == "list"
+            else set_connected(args.app, args.action == "connect"))
+    _print({"apps": rows})
+    return 1 if any(row["error"] for row in rows) else 0
+
+
 def cmd_path(args: argparse.Namespace) -> int:
     ws = Workspace.from_env()
     try:
@@ -530,6 +539,13 @@ def build_parser() -> argparse.ArgumentParser:
     sec_list.add_argument("--workspace", default="")
     sec_list.add_argument("--json", action="store_true")
     sec_list.set_defaults(func=cmd_secrets)
+
+    apps = sub.add_parser(
+        "apps", help="Give other agent apps the suite's tools, or take them back.")
+    apps.add_argument("action", nargs="?", default="list",
+                      choices=("list", "connect", "disconnect"))
+    apps.add_argument("app", nargs="?", default="all", help="App id, or all.")
+    apps.set_defaults(func=cmd_apps)
 
     doc = sub.add_parser("doctor", help="Audit secret hygiene, permissions, and legacy state.")
     doc.add_argument("--json", action="store_true")
