@@ -107,6 +107,16 @@ class AppsTest(unittest.TestCase):
                          {"model": "x", "mcp_servers": {"gh": {"command": "gh"}}})
         self.assertIn("# mine", path.read_text())
 
+    def test_a_package_can_register_only_itself(self) -> None:
+        old = {"agents-memory": {"command": "old"}, "agents-traces": {"command": "t"}}
+        path = self.put(".cursor/mcp.json", json.dumps({"mcpServers": old}))
+        apps.set_connected("cursor", True, ("agents-memory",))
+        self.assertEqual(json.loads(path.read_text())["mcpServers"],
+                         {**old, "agents-memory": ENTRY})
+        apps.set_connected("cursor", False, ("agents-memory",))
+        self.assertEqual(json.loads(path.read_text())["mcpServers"],
+                         {"agents-traces": {"command": "t"}})
+
     def test_one_broken_file_is_left_alone_and_reported(self) -> None:
         broken = self.put(".cursor/mcp.json", '{"mcpServers": ')
         self.put(".claude.json", "{}")
