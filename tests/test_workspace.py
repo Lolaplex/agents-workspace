@@ -443,6 +443,31 @@ class TestLifecycle(unittest.TestCase):
             self.assertEqual(again.label, "personal")
             self.assertEqual(again.default_persona, "default")
 
+    def test_update_workspace_refuses_malformed_meta(self):
+        # A present-but-unparseable workspace.json must fail loudly —
+        # merging the kwargs payload onto {} would clobber every field
+        # the caller did not pass (observed as a synced ws collapsing to
+        # a bare {sync_hosts, sync_policy} projection after an
+        # unreadable-file read).
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a", label="personal")
+            ws_file = host.workspaces_dir / "a" / "workspace.json"
+            ws_file.write_text("{corrupt", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                host.update_workspace("a", label="renamed")
+            self.assertEqual(ws_file.read_text(encoding="utf-8"), "{corrupt")
+
+    def test_init_refuses_malformed_meta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host.open(tmp)
+            host.create("a")
+            ws_file = host.workspaces_dir / "a" / "workspace.json"
+            ws_file.write_text("[1,2]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                host.workspace("a").init(label="a")
+            self.assertEqual(ws_file.read_text(encoding="utf-8"), "[1,2]")
+
     def test_create_persona(self):
         with tempfile.TemporaryDirectory() as tmp:
             host = Host.open(tmp)

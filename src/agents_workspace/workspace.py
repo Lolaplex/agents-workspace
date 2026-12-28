@@ -1776,6 +1776,13 @@ class Host:
             raise ValueError(f"unknown workspace id: {ws_id!r}")
         ws = self.workspace(ws_id, env=env)
         meta = _read_meta(ws.dir)
+        if not meta:
+            # workspace_exists passed: a present-but-unreadable or malformed
+            # workspace.json must never be silently overwritten with only
+            # the kwargs payload — that clobbers every field not passed.
+            raise ValueError(
+                f"workspace metadata unreadable or malformed: {ws.workspace_file}"
+            )
         if label is not None:
             clean_label = label.strip()
             if clean_label:
@@ -2698,10 +2705,17 @@ class Workspace:
         if self.workspace_file.is_file():
             try:
                 prev = json.loads(self.workspace_file.read_text(encoding="utf-8"))
-                if isinstance(prev, dict):
-                    meta.update(prev)
-            except (OSError, json.JSONDecodeError):
-                pass
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(
+                    "existing workspace metadata unreadable or malformed: "
+                    f"{self.workspace_file}"
+                ) from exc
+            if not isinstance(prev, dict):
+                raise ValueError(
+                    "existing workspace metadata is not a JSON object: "
+                    f"{self.workspace_file}"
+                )
+            meta.update(prev)
         meta.update(
             {
                 "id": self.id or self.dir.name or new_workspace_id(),
