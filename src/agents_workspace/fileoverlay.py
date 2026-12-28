@@ -261,6 +261,23 @@ def _source_is_projected_loser(row: dict[str, Any], source: Path, source_ms: int
     return row.get("sha256") != source_hash
 
 
+def _is_own_copy(row: dict[str, Any], source: Path, source_ms: int) -> bool:
+    """True when the projection is the unchanged copy of this very source.
+
+    Its clock can be ahead of the file time: a name that is used again right
+    after its deletion is stamped after the tombstone. The file is still the
+    one of this host, so it stays editable and removable here.
+    """
+
+    copied = row.get("source_sha256")
+    return (
+        bool(copied)
+        and copied == row.get("sha256")
+        and row.get("source_mtime_ms") == source_ms
+        and _sha256_file(source) == copied
+    )
+
+
 def effective_entries(domain_root: Path) -> dict[str, EffectiveFile]:
     """Live source+projection union below one file-domain root.
 
@@ -296,7 +313,7 @@ def effective_entries(domain_root: Path) -> dict[str, EffectiveFile]:
                 and projection.is_file()
                 and (
                     source is None
-                    or ord_ms > source_ms
+                    or (ord_ms > source_ms and not _is_own_copy(row, source, source_ms))
                     or (
                         ord_ms == source_ms
                         and _source_is_projected_loser(row, source, source_ms)
