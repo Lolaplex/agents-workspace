@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `agents-workspace apps [list|connect|disconnect] [app|all]` and `agents_workspace.apps`: give other agent apps on this computer (Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI, Antigravity, VS Code, Windsurf, Zed) the suite's tools, or take them back. Other servers, settings and comments stay as they are.
 
+### Fixed
+- A file that is made again under the same name right after its deletion stays removable on the host that made it. Its synced copy was taken for the newer file of another host.
+
 ### Security
 - Portable `repos[].url` content-scan (klanker#290): `_validate_repos` now refuses credential-bearing URLs (`https://token@host`, `https://user:pass@host`, `ssh://user:pass@host`, `user:pass@host:...`) and local-path-shaped URLs (`file://`, `/abs`, `~/`, `./`, `../`, Windows drive/UNC paths) while preserving standard remote HTTPS/HTTP/SSH/git URLs and empty URLs.
 - `fileoverlay` no longer follows junctions/reparse points (klanker#312): `_iter_source_files` prunes reparse directories from the `os.walk` descent and skips reparse leaves — previously a Windows directory junction (`mklink /J`, needs no admin rights) planted inside a file domain was invisible to the `is_symlink()` leaf check while `os.walk` descended into it, leaking out-of-tree file content into the overlay union read surface (`effective_entries`/`effective_file` and every consumer above them).

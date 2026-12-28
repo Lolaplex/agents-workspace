@@ -114,6 +114,22 @@ def test_projected_same_ms_loser_yields_but_fresh_edit_does_not(tmp_path):
     assert effective.path.read_text(encoding="utf-8") == "fresh-edit"
 
 
+def test_the_copy_of_an_unchanged_source_leaves_it_with_this_host(tmp_path):
+    """A name used again right after its deletion is stamped after the file time."""
+    root = tmp_path / "schedules"
+    source = _write(root / "a.json", "{}", ms=1000)
+    digest = hashlib.sha256(b"{}").hexdigest()
+    row = _live(2500, sha256=digest, source_sha256=digest, source_mtime_ms=1000)
+    _write(root / "projection" / "a.json", "{}", ms=2500)
+    index = _write(root / "projection" / "index.json", json.dumps(_manifest({"a.json": row})), ms=2500)
+    assert effective_file_entry(root, "a.json").origin == "source"
+
+    row["sha256"] = "1" * 64  # another host wrote later
+    _write(index, json.dumps(_manifest({"a.json": row})), ms=2600)
+    assert effective_file_entry(root, "a.json").origin == "projection"
+    assert source.exists()
+
+
 def test_tombstone_hides_only_older_sources(tmp_path):
     root = tmp_path / "rules"
     _write(root / "HARD.md", "stale", ms=1000)
