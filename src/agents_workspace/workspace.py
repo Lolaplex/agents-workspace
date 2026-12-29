@@ -19,6 +19,7 @@ Nothing here touches the network or starts a process.
 from __future__ import annotations
 
 import hashlib
+import errno
 import json
 import logging
 import os
@@ -936,6 +937,17 @@ def workspace_folders(host_dir_path, ws_id: str) -> list[str]:
     if not isinstance(raw, list):
         return []
     return [str(p) for p in raw if isinstance(p, str) and p.strip()]
+
+
+def _move(src: str, dst: str) -> None:
+    """Rename. Copy only to another drive: ``shutil.move`` also copies a folder
+    that is in use on Windows, and then deletes the half of it that it can."""
+    try:
+        os.rename(src, dst)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV and getattr(exc, "winerror", 0) != 17:
+            raise
+        shutil.move(src, dst)
 
 
 def effective_workdir_lock(ws: "Workspace") -> bool:
@@ -1921,7 +1933,7 @@ class Host:
             dst = trash / f"{ws_id}-{stamp}"
             while dst.exists():
                 dst = trash / f"{ws_id}-{stamp}-{secrets.token_hex(2)}"
-            shutil.move(str(root), str(dst))
+            _move(str(root), str(dst))
             result = dst
         # Never leave a dangling default_workspace behind: re-point to the
         # next remaining workspace or drop the key when none are left.
@@ -2003,7 +2015,7 @@ class Host:
         dst = self._workspaces_dir(env) / ws_id
         if dst.exists():
             raise ValueError(f"workspace id already exists: {ws_id!r}")
-        shutil.move(str(target), str(dst))
+        _move(str(target), str(dst))
         return self.workspace(ws_id, env=env)
 
     def purge_archived_workspace(

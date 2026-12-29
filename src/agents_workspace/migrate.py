@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Iterable, List, Optional
 
 from .fileoverlay import is_projection_part
-from .workspace import DIR_DOMAINS, INFRA_SECRET_KEYS, Host, Workspace, _read_meta, default_host_dir
+from .workspace import DIR_DOMAINS, INFRA_SECRET_KEYS, Host, Workspace, _move, _read_meta, default_host_dir
 
 # Legacy entries that belong to a workspace's data tree.
 _WS_FILES = (
@@ -566,17 +566,6 @@ def _conflict_path(conflicts_root: Path, host_dir: Path, dst: Path,
         final = base.with_name(f"{base.name}.{n}")
         n += 1
     return final
-
-
-def _move(src: str, dst: str) -> None:
-    """Rename. Copy only to another drive: ``shutil.move`` also copies a folder
-    that is in use on Windows, and then deletes the half of it that it can."""
-    try:
-        os.rename(src, dst)
-    except OSError as exc:
-        if exc.errno != errno.EXDEV and getattr(exc, "winerror", 0) != 17:
-            raise
-        shutil.move(src, dst)
 
 
 def _drop_empty_workspaces(root: Path) -> None:
