@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Added workspace-bound browser profile guard `agents_workspace.cdp_guard` (`validate_browser_profile_dir`, `BrowserProfileEscapeError`) refusing traversal, symlink escapes, and system Chrome profiles.
 - `agents_workspace.temporary`: chats whose id starts with `ses_tmp` write into one folder that closing deletes.
 - `agents-workspace apps [list|connect|disconnect] [app|all]` and `agents_workspace.apps`: give other agent apps on this computer (Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI, Antigravity, VS Code, Windsurf, Zed) the suite's tools, or take them back. Other servers, settings and comments stay as they are.
 
