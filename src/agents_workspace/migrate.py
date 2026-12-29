@@ -5,6 +5,7 @@ log per run under ``<host>/logs/``. ``--rollback <log>`` reverses it.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -567,6 +568,26 @@ def _conflict_path(conflicts_root: Path, host_dir: Path, dst: Path,
     return final
 
 
+def _move(src: str, dst: str) -> None:
+    """Rename. Copy only to another drive: ``shutil.move`` also copies a folder
+    that is in use on Windows, and then deletes the half of it that it can."""
+    try:
+        os.rename(src, dst)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV and getattr(exc, "winerror", 0) != 17:
+            raise
+        shutil.move(src, dst)
+
+
+def _drop_empty_workspaces(root: Path) -> None:
+    """An empty ``workspaces/`` would look like a host that was migrated."""
+    for base, _folders, _files in os.walk(root, topdown=False):
+        try:
+            os.rmdir(base)
+        except OSError:
+            pass  # holds something
+
+
 def _merge_tree(src: Path, dst: Path, conflicts_root: Path,
                 host_dir: Path, done: List[Move]) -> None:
     """Merge src dir into dst: free entries move, identical files are
@@ -578,7 +599,7 @@ def _merge_tree(src: Path, dst: Path, conflicts_root: Path,
             continue
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(child), str(target))
+            _move(str(child), str(target))
             done.append(Move(child, target, "merge"))
             continue
         if child.is_file() and target.is_file() \
@@ -588,7 +609,7 @@ def _merge_tree(src: Path, dst: Path, conflicts_root: Path,
             continue
         cpath = _conflict_path(conflicts_root, host_dir, dst, child.name)
         cpath.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(child), str(cpath))
+        _move(str(child), str(cpath))
         done.append(Move(child, cpath, "conflict"))
     src.rmdir()
 
@@ -606,7 +627,7 @@ def _resolve_collision(m: Move, conflicts_root: Path, host_dir: Path,
         return
     cpath = _conflict_path(conflicts_root, host_dir, m.dst.parent, m.src.name)
     cpath.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(m.src), str(cpath))
+    _move(str(m.src), str(cpath))
     done.append(Move(m.src, cpath, "conflict"))
 
 
@@ -831,7 +852,7 @@ def execute_migration(moves: list[Move], host: Host, *,
                     _resolve_collision(m, conflicts_root, host.dir, done)
                     continue
                 m.dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(m.src), str(m.dst))
+                _move(str(m.src), str(m.dst))
                 done.append(m)
         except Exception:
             # best-effort reverse what already moved, then re-raise
@@ -843,9 +864,10 @@ def execute_migration(moves: list[Move], host: Host, *,
                         _rollback_merge(m.src, m.dst, m.to_dict())
                         continue
                     m.src.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(m.dst), str(m.src))
+                    _move(str(m.dst), str(m.src))
                 except OSError:
                     pass
+            _drop_empty_workspaces(host.dir / "workspaces")
             raise
         log_path.write_text(
             json.dumps(
@@ -877,7 +899,7 @@ def rollback(log_path: Path) -> int:
         if not dst.exists():
             continue
         src.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(dst), str(src))
+        _move(str(dst), str(src))
         restored += 1
     return restored
 
