@@ -814,19 +814,31 @@ class TestHostIdAndServeState(unittest.TestCase):
             self.assertEqual(data["default_workspace"], "alpha")
             self.assertEqual(data["host_id"], hid)
 
-    def test_host_id_survives_corrupt_agents_json(self):
+    def test_corrupt_agents_json_fails_closed_and_recovers_after_repair(self):
         from unittest.mock import patch
 
         with tempfile.TemporaryDirectory() as tmp:
             host = Host.open(tmp)
             host.dir.mkdir(parents=True, exist_ok=True)
             host.agents_json.write_text("{corrupt", encoding="utf-8")
+            before = host.agents_json.read_bytes()
             with patch(
                 "agents_workspace.workspace._agents_keys_did", return_value=""
             ):
-                hid = host.host_id()
-            self.assertTrue(hid.startswith("host_"))
-            self.assertEqual(host.host_id(), hid)
+                with self.assertRaisesRegex(ValueError, "malformed host config"):
+                    host.host_id()
+            self.assertEqual(host.agents_json.read_bytes(), before)
+
+            host.agents_json.write_text(
+                '{"host_id":"host_repaired","custom":"kept"}\n', encoding="utf-8"
+            )
+            with patch(
+                "agents_workspace.workspace._agents_keys_did",
+                return_value="did:key:zOther",
+            ):
+                self.assertEqual(host.host_id(), "host_repaired")
+            data = json.loads(host.agents_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["custom"], "kept")
 
     def test_host_id_prefers_did_lookup(self):
         from unittest.mock import patch
