@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Hard-deleting or purging an archived workspace now removes read-only files (mode 0444). On Windows `shutil.rmtree` failed with WinError 5 and left the tree behind.
 - Concurrent startups and host settings updates now preserve the same
   host identity. An unreadable or malformed `agents.json` reports an
   error instead of being overwritten with a new identity.
