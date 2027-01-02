@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agents-workspace apps [list|connect|disconnect] [app|all]` and `agents_workspace.apps`: give other agent apps on this computer (Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI, Antigravity, VS Code, Windsurf, Zed) the suite's tools, or take them back. Other servers, settings and comments stay as they are.
 
 ### Fixed
+
+- Concurrent startups and host settings updates now preserve the same
+  host identity. An unreadable or malformed `agents.json` reports an
+  error instead of being overwritten with a new identity.
 - Archiving a workspace whose files are in use changes nothing. On Windows it used to copy the folder and delete half of the original.
 - `migrate` changes nothing when a folder is in use. On Windows it copied such a folder and deleted a part of it, and an empty `workspaces/` stayed that made the host look migrated.
 - A file that is made again under the same name right after its deletion stays removable on the host that made it. Its synced copy was taken for the newer file of another host.

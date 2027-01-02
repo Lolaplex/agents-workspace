@@ -29,6 +29,7 @@ import socket
 import subprocess
 import shutil
 import sys
+import time
 import uuid
 import warnings
 from dataclasses import dataclass, field, replace
@@ -37,6 +38,11 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .compat import read_alias
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 ENV_HOST_DIR = "AGENTS_HOST_DIR"
 ENV_WORKSPACE = "AGENTS_WORKSPACE"  # workspace id, not a path
@@ -460,6 +466,118 @@ def host_config(
     """Read ``<host>/agents.json`` as a dict (empty dict when absent/invalid)."""
     target = host or Host.from_env(env)
     return _json_dict(target.agents_json)
+
+
+class HostConfigError(ValueError):
+    """``agents.json`` exists but cannot be trusted as a JSON object."""
+
+
+_HOST_CONFIG_LOCK_TIMEOUT_SEC = 10.0
+
+
+def _read_host_config_strict(path: Path) -> dict:
+    """Read ``agents.json`` for mutation, distinguishing missing from corrupt."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise HostConfigError(f"unreadable host config: {path}") from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HostConfigError(f"malformed host config: {path}") from exc
+    if not isinstance(data, dict):
+        raise HostConfigError(f"host config must contain a JSON object: {path}")
+    return data
+
+
+def _try_host_config_lock(fd: int) -> None:
+    if os.name == "nt":
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_host_config(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+class _HostConfigLock:
+    """Advisory cross-process lock for one host's ``agents.json``."""
+
+    def __init__(self, host: "Host") -> None:
+        self._lock = host.run / "agents.json.lock"
+        self._fd: int | None = None
+
+    def __enter__(self) -> "_HostConfigLock":
+        self._lock.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + _HOST_CONFIG_LOCK_TIMEOUT_SEC
+        delay = 0.005
+        while True:
+            try:
+                fd = os.open(self._lock, os.O_RDWR | os.O_CREAT, 0o600)
+            except PermissionError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+            else:
+                try:
+                    _try_host_config_lock(fd)
+                except OSError as exc:
+                    os.close(fd)
+                    if os.name != "nt" and not isinstance(exc, BlockingIOError):
+                        raise
+                else:
+                    self._fd = fd
+                    return self
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"host config lock timeout ({self._lock})")
+            time.sleep(delay)
+            delay = min(delay * 2, 0.2)
+
+    def __exit__(self, *_exc: object) -> None:
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            _unlock_host_config(fd)
+        finally:
+            os.close(fd)
+
+
+def _mutate_host_config(host: "Host", mutation) -> Any:
+    """Run one strict read-merge-write of ``agents.json`` under the host lock."""
+    with _HostConfigLock(host):
+        data = _read_host_config_strict(host.agents_json)
+        result = mutation(data)
+        _atomic_json_write(host.agents_json, data)
+        return result
+
+
+def _strict_host_id(data: Mapping, path: Path) -> str:
+    if "host_id" not in data:
+        return ""
+    existing = data.get("host_id")
+    if isinstance(existing, str) and existing.strip():
+        return existing.strip()
+    raise HostConfigError(f"host config has malformed host_id: {path}")
+
+
+def _host_key_material_exists(path: Path) -> bool:
+    try:
+        return path.stat().st_size > 0
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
 
 
 def workspace_config(ws: "Workspace | None" = None) -> dict:
@@ -1092,19 +1210,46 @@ class Host:
 
         Order: ``agents.json["host_id"]`` > optional ``agents_keys`` DID
         lookup (never reads private key bytes) > freshly minted
-        ``host_<uuid4hex>`` persisted atomically into ``agents.json``.
+        ``host_<uuid4hex>``. The first resolved fallback is frozen into
+        ``agents.json`` under the host-config lock: later key/process
+        failures can never replace an identity that was already handed out.
         """
-        existing = host_config(self).get("host_id")
-        if isinstance(existing, str) and existing.strip():
-            return existing.strip()
+        with _HostConfigLock(self):
+            existing = _strict_host_id(
+                _read_host_config_strict(self.agents_json), self.agents_json
+            )
+            if existing:
+                return existing
         did = _agents_keys_did(self)
-        if did:
-            return did
-        host_id = f"host_{uuid.uuid4().hex}"
-        data = host_config(self)
-        data["host_id"] = host_id
-        _atomic_json_write(self.agents_json, data)
-        return host_id
+        with _HostConfigLock(self):
+            data = _read_host_config_strict(self.agents_json)
+            existing = _strict_host_id(data, self.agents_json)
+            if existing:
+                return existing
+            if not did and _host_key_material_exists(self.keys / "host.ed25519"):
+                raise RuntimeError(
+                    f"host key exists but its DID could not be resolved "
+                    f"({self.keys / 'host.ed25519'}); refusing to mint a "
+                    "replacement host_id"
+                )
+            host_id = did or f"host_{uuid.uuid4().hex}"
+            data["host_id"] = host_id
+            _atomic_json_write(self.agents_json, data)
+            return host_id
+
+    def update_host_config(self, **changes: Any) -> dict:
+        """Atomically shallow-merge top-level ``agents.json`` changes.
+
+        Unknown existing keys are preserved, explicit values are written
+        as supplied (including ``None``), and a corrupt existing config
+        fails closed instead of being replaced.
+        """
+
+        def mutate(data: dict) -> dict:
+            data.update(changes)
+            return dict(data)
+
+        return _mutate_host_config(self, mutate)
 
     def host_label(self) -> str:
         """Human-friendly display label for this host.
@@ -1133,10 +1278,11 @@ class Host:
         clean = _sanitize_host_label(label)
         if not clean:
             raise ValueError("host_label must be non-empty")
-        data = host_config(self)
-        data["host_label"] = clean
-        _atomic_json_write(self.agents_json, data)
-        return clean
+        def mutate(data: dict) -> str:
+            data["host_label"] = clean
+            return clean
+
+        return _mutate_host_config(self, mutate)
 
     def sync_node_id(self) -> str:
         """HLC-safe node identifier derived from ``host_id()``.
@@ -1221,10 +1367,11 @@ class Host:
         """Persist ``agents.json["owner_user"]`` atomically, preserving keys."""
         if not _valid_id(uid):
             raise ValueError(f"invalid user id: {uid!r}")
-        data = host_config(self)
-        data["owner_user"] = uid
-        _atomic_json_write(self.agents_json, data)
-        return uid
+        def mutate(data: dict) -> str:
+            data["owner_user"] = uid
+            return uid
+
+        return _mutate_host_config(self, mutate)
 
     def user(self, uid: str) -> "User":
         """Read ``<host>/users/<uid>/user.json`` fail-closed."""
@@ -1654,10 +1801,11 @@ class Host:
     def _record_default_workspace(self, ws_id: str) -> None:
         """Persist the host entry workspace without dropping other host config."""
         clean = _valid_id(ws_id)
-        data = host_config(self)
-        data["default_workspace"] = clean
-        data["home_workspace"] = clean
-        _atomic_json_write(self.agents_json, data)
+        def mutate(data: dict) -> None:
+            data["default_workspace"] = clean
+            data["home_workspace"] = clean
+
+        _mutate_host_config(self, mutate)
 
     def home_workspace_id(self) -> str:
         """Resolve the explicit home workspace, with legacy fallbacks."""
@@ -1677,10 +1825,11 @@ class Host:
         clean = _valid_id(ws_id)
         if not self.workspace_exists(clean):
             raise ValueError(f"unknown workspace id: {clean!r}")
-        data = host_config(self)
-        data["home_workspace"] = clean
-        data["default_workspace"] = clean
-        _atomic_json_write(self.agents_json, data)
+        def mutate(data: dict) -> None:
+            data["home_workspace"] = clean
+            data["default_workspace"] = clean
+
+        _mutate_host_config(self, mutate)
         return self.workspace(clean)
 
     def _create_entry_workspace(self, env: Mapping[str, str] | None = None) -> "Workspace":
@@ -1937,16 +2086,17 @@ class Host:
             result = dst
         # Never leave a dangling default_workspace behind: re-point to the
         # next remaining workspace or drop the key when none are left.
-        data = host_config(self)
-        if str(data.get("default_workspace") or "").strip() == ws_id:
-            remaining = self.list_workspaces(env=env)
-            if remaining:
-                data["default_workspace"] = sorted(
-                    remaining, key=lambda w: w.dir.name
-                )[0].id
-            else:
-                data.pop("default_workspace", None)
-            _atomic_json_write(self.agents_json, data)
+        with _HostConfigLock(self):
+            data = _read_host_config_strict(self.agents_json)
+            if str(data.get("default_workspace") or "").strip() == ws_id:
+                remaining = self.list_workspaces(env=env)
+                if remaining:
+                    data["default_workspace"] = sorted(
+                        remaining, key=lambda w: w.dir.name
+                    )[0].id
+                else:
+                    data.pop("default_workspace", None)
+                _atomic_json_write(self.agents_json, data)
         return result
 
     def _archive_target(
