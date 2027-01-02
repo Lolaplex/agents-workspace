@@ -28,6 +28,7 @@ import secrets
 import socket
 import subprocess
 import shutil
+import stat
 import sys
 import time
 import uuid
@@ -38,6 +39,23 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .compat import read_alias
+
+
+def _handle_readonly(func, p, _exc_info):
+    try:
+        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+    func(p)
+
+
+def _rmtree(path: Path) -> None:
+    """shutil.rmtree tolerant of read-only files (Windows WinError 5)."""
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_handle_readonly)
+    else:
+        shutil.rmtree(path, onerror=_handle_readonly)
+
 
 if os.name == "nt":
     import msvcrt
@@ -2073,7 +2091,7 @@ class Host:
         except Exception:
             pass  # container cleanup is best-effort; the sweep handles strays
         if hard:
-            shutil.rmtree(root)
+            _rmtree(root)
             result = root
         else:
             trash = self._workspaces_dir(env) / ".trash"
@@ -2173,7 +2191,7 @@ class Host:
     ) -> Path:
         """Permanently remove one validated archived workspace directory."""
         target = self._archive_target(archive_id, env=env)
-        shutil.rmtree(target)
+        _rmtree(target)
         return target
 
 
